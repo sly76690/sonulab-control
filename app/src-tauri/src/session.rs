@@ -174,6 +174,9 @@ pub(crate) fn with_generation<T>(
         return Err("obsolete session command".into());
     }
     if generation.is_some() {
+        if guard.as_ref().is_some_and(|session| session.broken) {
+            return Err("device session is retired".into());
+        }
         f(guard.as_mut())
     } else {
         f(None)
@@ -272,7 +275,7 @@ pub(crate) fn connect_in(
     address: Option<&str>,
 ) -> Result<Snapshot, String> {
     connect_with(state, poll, |cancel| {
-        open_session_with_cancel(source, address, cancel)
+        open_session_with_cancel(source, address, cancel, None)
     })
 }
 
@@ -327,13 +330,19 @@ pub(crate) fn open_session(
     source: &str,
     address: Option<&str>,
 ) -> Result<(Session, Snapshot), String> {
-    open_session_with_cancel(source, address, std::sync::Arc::new(AtomicBool::new(false)))
+    open_session_with_cancel(
+        source,
+        address,
+        std::sync::Arc::new(AtomicBool::new(false)),
+        None,
+    )
 }
 
 fn open_session_with_cancel(
     source: &str,
     address: Option<&str>,
     cancel: std::sync::Arc<AtomicBool>,
+    expected_id: Option<&str>,
 ) -> Result<(Session, Snapshot), String> {
     use stomp_core::diag;
     if cancel.load(Ordering::SeqCst) {
@@ -389,6 +398,9 @@ fn open_session_with_cancel(
         diag::log("conn", format!("reading device info failed: {e}"));
         err(e)
     })?;
+    if let Some(expected) = expected_id {
+        verify_recovery_identity(expected, &info.id)?;
+    }
     stomp_core::progress::stage("Receiving the pedal's settings");
     let tree = client.browse("root").map_err(|e| {
         diag::log("conn", format!("reading the tree failed: {e}"));
@@ -404,6 +416,9 @@ fn open_session_with_cancel(
             opened.elapsed().as_millis()
         ),
     );
+    if let Some(expected) = expected_id {
+        verify_recovery_identity(expected, recovery_identity(&tree).unwrap_or(""))?;
+    }
     let nodes = snapshot_nodes(&tree);
     Ok((
         Session {
@@ -511,6 +526,162 @@ pub async fn connect<R: Runtime>(
         connect_guarded(&app.state::<TunerPoll>().1, || {
             connect_blocking(&app, &source, address.as_deref())
         })
+    })
+    .await
+}
+
+
+fn recovery_identity(tree: &Tree) -> Option<&str> {
+    tree.get("root\\sys\\_id")
+        .and_then(|node| node.value.as_str())
+        .filter(|id| !id.trim().is_empty())
+}
+
+fn verify_recovery_identity(expected: &str, observed: &str) -> Result<(), String> {
+    if expected.trim().is_empty() || expected != observed {
+        return Err("recovery device identity mismatch or unavailable".into());
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub(crate) struct RecoveryStatus {
+    broken: bool,
+    generation: Option<u64>,
+}
+
+/// Read local state only; no extra frame is sent to the device.
+#[tauri::command]
+pub async fn recovery_status<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<RecoveryStatus, String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let slot = state.0.lock().map_err(err)?;
+        let generation = session_generation(&state)?;
+        Ok(RecoveryStatus {
+            broken: generation.is_some() && slot.as_ref().is_some_and(|s| s.broken),
+            generation,
+        })
+    })
+    .await
+}
+
+fn recover_in(
+    state: &AppState,
+    poll: &TunerPoll,
+    expected_generation: u64,
+    address: Option<&str>,
+    progress: impl Fn(u8, &str),
+) -> Result<Snapshot, String> {
+    use stomp_core::recovery::RecoveryManager;
+    // Lock slot then lifecycle, as for ordinary command admission. Reserve only the exact
+    // broken generation that requested recovery; a concurrent manual connection wins.
+    let mut slot = state.0.lock().map_err(err)?;
+    let old = slot.as_ref().ok_or("no session to recover")?;
+    if !old.broken || old.source == "sim" {
+        return Err("session is not eligible for recovery".into());
+    }
+    let identity = recovery_identity(&old.tree)
+        .ok_or("device identity unavailable; reconnect manually")?
+        .to_owned();
+    let source = old.source.clone();
+    let (generation, mut transition, cancel) = {
+        let mut lifecycle = state.1.lock().map_err(err)?;
+        if lifecycle.shutting_down
+            || lifecycle.physical_busy
+            || lifecycle.phase != Phase::Connected
+            || lifecycle.generation != expected_generation
+        {
+            return Err("obsolete recovery request".into());
+        }
+        let generation = lifecycle.advance(Phase::Connecting)?;
+        lifecycle.cancellation.store(true, Ordering::SeqCst);
+        lifecycle.cancellation = std::sync::Arc::new(AtomicBool::new(false));
+        lifecycle.physical_busy = true;
+        (
+            generation,
+            PhysicalTransition(Some(state.1.clone())),
+            lifecycle.cancellation.clone(),
+        )
+    };
+    poll.0.fetch_add(1, Ordering::SeqCst);
+    let old = slot.take();
+    drop(slot);
+    // Broken sessions never send cleanup writes.
+    close_session(old);
+    let mut manager = RecoveryManager::new(generation, 3);
+    let mut last_error = "recovery attempts exhausted".to_owned();
+    for attempt in 1..=3_u8 {
+        if cancel.load(Ordering::SeqCst) {
+            manager.cancel();
+            return Err("recovery cancelled".into());
+        }
+        if !manager.released(generation) {
+            break;
+        }
+        let Some(delay) = manager.retry_delay_ms() else {
+            break;
+        };
+        progress(attempt, "Waiting to reconnect");
+        let deadline = Instant::now() + Duration::from_millis(delay);
+        while Instant::now() < deadline {
+            if cancel.load(Ordering::SeqCst) {
+                manager.cancel();
+                return Err("recovery cancelled".into());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let ticket = manager
+            .start_attempt(generation)
+            .ok_or("invalid recovery transition")?;
+        progress(attempt, "Verifying device and receiving settings");
+        match open_session_with_cancel(&source, address, cancel.clone(), Some(&identity)) {
+            Ok((mut session, snapshot)) => {
+                if !manager.opened(ticket, true) || !manager.resynchronised(ticket) {
+                    return Err("invalid recovery result".into());
+                }
+                // Never restore editing or replay old queued writes automatically.
+                session.editing = false;
+                let mut slot = state.0.lock().map_err(err)?;
+                let mut lifecycle = state.1.lock().map_err(err)?;
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("recovery cancelled".into());
+                }
+                lifecycle.complete(generation, true)?;
+                *slot = Some(session);
+                lifecycle.physical_busy = false;
+                transition.0 = None;
+                return Ok(snapshot);
+            }
+            Err(error) => {
+                last_error = error;
+                manager.failed(ticket);
+            }
+        }
+    }
+    Err(last_error)
+}
+
+#[tauri::command]
+pub async fn recover_connection<R: Runtime>(
+    expected_generation: u64,
+    address: Option<String>,
+    app: AppHandle<R>,
+) -> Result<Snapshot, String> {
+    blocking(move || {
+        recover_in(
+            &app.state::<AppState>(),
+            &app.state::<TunerPoll>(),
+            expected_generation,
+            address.as_deref(),
+            |attempt, stage| {
+                let _ = app.emit(
+                    "connect-progress",
+                    serde_json::json!({ "stage": format!("Recovery {attempt}/3: {stage}") }),
+                );
+            },
+        )
     })
     .await
 }

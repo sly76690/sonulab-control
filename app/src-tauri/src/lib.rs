@@ -159,6 +159,8 @@ pub fn run() {
             available_sources,
             save_export,
             refresh,
+            recovery_status,
+            recover_connection,
             refresh_paths,
             start_tuner,
             stop_tuner,

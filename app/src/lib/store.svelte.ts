@@ -245,6 +245,7 @@ class AppStore {
   /** Docked editor height in px once dragged (null = fill the space). Session-only. */
   editorHeight = $state<number | null>(null);
   
+  recovering = $state(false);
   #generation = 0;
   #connecting: Promise<void> | null = null;
   #disconnecting: Promise<void> | null = null;
@@ -278,6 +279,7 @@ class AppStore {
   supportedSources = $state<string[]>(["usb", "ble", "wifi"]);
 
   async connect(source: api.Source, address?: string) {
+    if (this.recovering) return;
     const requested = this.#generation;
     if (this.#disconnecting) {
       await this.#disconnecting;
@@ -402,6 +404,7 @@ class AppStore {
 
   async #disconnectOnce() {
     ++this.#generation;
+    this.recovering = false;
     this.#busy = false;
     this.tree = null;
     this.#stopPolling();
@@ -1284,6 +1287,75 @@ class AppStore {
     this.#notifyIdle();
   }
 
+
+  /** A hardware failure is recovered only when Rust confirms that the current generation is broken. */
+  async #recoverLostLink(generation: number): Promise<boolean> {
+    if (!api.inTauri() || !this.source || this.source === "sim" || this.recovering) return false;
+    const health = await api.recoveryStatus().catch(() => null);
+    if (generation !== this.#generation) return true;
+    if (!health?.broken || health.generation === null) return false;
+    const source = this.source;
+    const address = this.#connAddress;
+    const hadDirty = this.dirty;
+    const ticket = ++this.#generation;
+    this.recovering = true;
+    this.status = "connecting";
+    this.connectingSource = source;
+    this.connectStage = "Recovering connection";
+    this.connectHeard = Date.now();
+    this.tree = null;
+    this.editing = false;
+    this.#busy = false;
+    this.busy = false;
+    this.#stopPolling();
+    this.#clearPending();
+    this.#tl.stopTunerPoll();
+    this.#tl.stopLive();
+    this.view = "main";
+    this.#answer("cancel");
+    let off: () => void = () => {};
+    try {
+      await this.stopBridge().catch(() => {});
+      if (ticket !== this.#generation) return true;
+      off = await api.onConnectProgress((p) => {
+        if (ticket !== this.#generation) return;
+        this.connectHeard = Date.now();
+        if (p.stage) this.connectStage = p.stage;
+      }).catch(() => () => {});
+      if (ticket !== this.#generation) return true;
+      const snap = await api.recoverConnection(health.generation, address);
+      if (ticket !== this.#generation) return true;
+      this.tree = new Tree(snap.nodes);
+      this.name = snap.name;
+      this.version = snap.version;
+      this.source = snap.source;
+      this.selected = null;
+      this.backup = null;
+      this.#resetHistory();
+      // Preserve the warning that an unsaved preset may need saving, never replay local edits.
+      this.dirty = hadDirty;
+      this.editing = false;
+      this.status = "connected";
+      this.error = "";
+      this.notice = "Connection restored. Device state reloaded; editing remains locked.";
+      this.#startPolling();
+    } catch (e) {
+      if (ticket === this.#generation) {
+        this.error = e instanceof Error ? e.message : String(e);
+        await this.disconnect();
+      }
+    } finally {
+      off();
+      if (ticket === this.#generation) {
+        this.recovering = false;
+        this.connectingSource = null;
+        this.connectStage = "";
+        this.connectBytes = 0;
+      }
+    }
+    return true;
+  }
+
   #startPolling() {
     this.#stopPolling();
     this.#timer = setInterval(() => void this.#poll(), POLL_MS);
@@ -1314,7 +1386,9 @@ class AppStore {
     } catch (e) {
       if (generation !== this.#generation) return;
       this.error = t("editor.msg.lostConnection", { why: e instanceof Error ? e.message : String(e) });
-      await this.disconnect();
+      if (!(await this.#recoverLostLink(generation)) && generation === this.#generation) {
+        await this.disconnect();
+      }
     } finally {
       if (generation === this.#generation) this.#busy = false;
     }

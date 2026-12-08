@@ -52,6 +52,14 @@ export async function onConnectProgress(cb: (p: ConnectProgress) => void): Promi
   return listen<ConnectProgress>("connect-progress", (e) => cb(e.payload));
 }
 
+export async function recoveryStatus(): Promise<{ broken: boolean; generation: number | null }> {
+  return inTauri() ? invoke("recovery_status") : { broken: false, generation: null };
+}
+
+export async function recoverConnection(expectedGeneration: number, address?: string): Promise<Snapshot> {
+  return invoke("recover_connection", { expectedGeneration, address: address?.trim() || null });
+}
+
 export async function refresh(): Promise<ValueChange[]> {
   return inTauri() ? invoke<ValueChange[]>("refresh") : [];
 }

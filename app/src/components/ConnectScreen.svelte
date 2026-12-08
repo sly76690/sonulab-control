@@ -65,6 +65,10 @@
   <div class="card">
     <h1>{t("connect.title")}</h1>
     {#if store.error}<p class="err" role="alert">{store.error}</p>{/if}
+    {#if store.recovering}
+      <p role="status" data-testid="recovery-status">{store.connectStage}</p>
+      <button data-testid="cancel-recovery" onclick={() => store.disconnect()}>Cancel recovery</button>
+    {/if}
 
     {#if desktop}
       <div class="head">
