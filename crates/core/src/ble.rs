@@ -169,6 +169,8 @@ impl BleTransport {
         let worker = std::thread::Builder::new()
             .name("stomp-ble".into())
             .spawn(move || {
+                // Move the entire RAII permit, not just its clean field, into the worker.
+                let mut permit = permit;
                 // A panic after touching the adapter leaves release uncertain.
                 permit.clean = false;
                 let rt = match tokio::runtime::Builder::new_current_thread()
