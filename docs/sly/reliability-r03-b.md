@@ -1,0 +1,3 @@
+# R03-B — Recovery state machine
+
+Pure policy, no device I/O. Old transport release is mandatory before every attempt. Attempt tickets fence stale results; generation is fixed per coordinator. An identity mismatch or failed open/snapshot requires release before retry. Backoff begins at 250 ms, doubles, caps at 8 s. The owner must enforce the delay, own cancellation and release, and atomically publish a verified snapshot for a new session generation. Cancelled or exhausted attempts cannot restart the coordinator. Four deterministic tests added. Runtime integration, actual release confirmation, persistent device identities, scheduling, and CI validation remain required. No replay of uncertain writes.
