@@ -1,0 +1,3 @@
+# R02-F-06 — Second CI repair
+
+At fab57af, Rust coverage and all E2E and security checks passed. The frontend suites failed two tests: reconnect after disconnect and desktop unsaved close. Connection requests made while teardown is pending now wait for the same shared disconnect promise and check the generation before proceeding. Repeated disconnect callers share the teardown promise. The desktop test now exercises the coordinated shutdown IPC (clean and confirmed dirty exit invoke it; cancellation does not; direct window destruction is never called). IPC failure is reported rather than escaping the handler. No thresholds changed. Fresh CI still required.

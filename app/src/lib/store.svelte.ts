@@ -247,7 +247,7 @@ class AppStore {
   
   #generation = 0;
   #connecting: Promise<void> | null = null;
-  #disconnecting = false;
+  #disconnecting: Promise<void> | null = null;
   #lock: Promise<void> = Promise.resolve();
   #pending = new Map<string, Pending>();
   /** When each node was last written, kept after confirmation so throttling spans drags. */
@@ -278,8 +278,11 @@ class AppStore {
   supportedSources = $state<string[]>(["usb", "ble", "wifi"]);
 
   async connect(source: api.Source, address?: string) {
-    if (this.#disconnecting) return;
     const requested = this.#generation;
+    if (this.#disconnecting) {
+      await this.#disconnecting;
+      if (requested !== this.#generation) return;
+    }
     if (this.#connecting) {
       await this.#connecting;
       if (requested !== this.#generation || this.#disconnecting || this.tree) return;
@@ -387,8 +390,17 @@ class AppStore {
   }
 
   async disconnect() {
-    if (this.#disconnecting) return;
-    this.#disconnecting = true;
+    if (this.#disconnecting) return this.#disconnecting;
+    const task = this.#disconnectOnce();
+    this.#disconnecting = task;
+    try {
+      await task;
+    } finally {
+      if (this.#disconnecting === task) this.#disconnecting = null;
+    }
+  }
+
+  async #disconnectOnce() {
     ++this.#generation;
     this.#busy = false;
     this.tree = null;
@@ -418,7 +430,6 @@ class AppStore {
     this.connectingSource = null;
     this.connectStage = "";
     this.connectBytes = 0;
-    this.#disconnecting = false;
   }
 
   /** Saving writes the current preset slot; allowed on every connection (the pedal is read back after). */

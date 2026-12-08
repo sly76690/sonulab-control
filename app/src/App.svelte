@@ -43,6 +43,8 @@
               const { invoke } = await import("@tauri-apps/api/core");
               await invoke("request_app_exit");
             }
+          } catch (error) {
+            store.writeError = error instanceof Error ? error.message : String(error);
           } finally {
             approving = false;
           }
