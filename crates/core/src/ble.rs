@@ -33,6 +33,46 @@ const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Admission {
+    busy: AtomicBool,
+    quarantined: AtomicBool,
+}
+
+impl Admission {
+    fn acquire(&self) -> Result<Permit<'_>> {
+        if self.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return Err(Error::disconnected("bluetooth transport transition in progress"));
+        }
+        let permit = Permit { admission: self, clean: false };
+        if self.quarantined.load(Ordering::SeqCst) {
+            // Do not clear quarantine while rejecting a new connection.
+            return Err(Error::disconnected("bluetooth release unconfirmed; reset Bluetooth or restart the app"));
+        }
+        Ok(permit)
+    }
+}
+
+struct Permit<'a> {
+    admission: &'a Admission,
+    clean: bool,
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        if !self.clean {
+            self.admission.quarantined.store(true, Ordering::SeqCst);
+        }
+        self.admission.busy.store(false, Ordering::SeqCst);
+    }
+}
+
+static BLE_ADMISSION: Admission = Admission {
+    busy: AtomicBool::new(false),
+    quarantined: AtomicBool::new(false),
+};
 
 /// Bound individual async stack calls; never detach a live BLE worker to
 /// pretend that ownership has been released.
@@ -49,12 +89,28 @@ async fn bounded_for<T>(
         .map_err(|_| Error::Timeout)
 }
 
-async fn disconnect_peripheral(peripheral: &Peripheral) {
+/// A successful disconnect call alone is not evidence that the OS reports a released link.
+async fn disconnect_peripheral(peripheral: &Peripheral) -> bool {
     match bounded(peripheral.disconnect()).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => diag::log("ble", format!("disconnect failed: {e}")),
         Err(e) => diag::log("ble", format!("disconnect deadline: {e}")),
     }
+    let released = bounded_for(RELEASE_TIMEOUT, async {
+        loop {
+            if matches!(peripheral.is_connected().await, Ok(false)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .is_ok();
+    if !released {
+        diag::log("ble", "release unconfirmed; further BLE opens quarantined");
+        BLE_ADMISSION.quarantined.store(true, Ordering::SeqCst);
+    }
+    released
 }
 
 /// Does an advertised name look like a StompStation?
@@ -94,22 +150,31 @@ impl BleTransport {
     }
 
     pub fn connect_cancellable(cancel: Arc<AtomicBool>) -> Result<Self> {
+        let mut permit = BLE_ADMISSION.acquire()?;
+        // A failed thread spawn has not touched the adapter.
+        permit.clean = true;
         let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<String>>();
         let worker = std::thread::Builder::new()
             .name("stomp-ble".into())
             .spawn(move || {
+                // A panic after touching the adapter leaves release uncertain.
+                permit.clean = false;
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
                     Ok(rt) => rt,
                     Err(e) => {
+                        permit.clean = true;
                         let _ = ready_tx.send(Err(ble_err(e)));
                         return;
                     }
                 };
                 rt.block_on(worker(jobs_rx, ready_tx, cancel));
+                drop(rt);
+                // Failed disconnects have already latched quarantine.
+                permit.clean = !BLE_ADMISSION.quarantined.load(Ordering::SeqCst);
             })
             .map_err(Error::Io)?;
         // The advertised name is only needed to decide what to connect to; wait for "ready".
@@ -201,7 +266,7 @@ async fn worker(
                 Err(e) => e,
                 Ok(Ok(_)) => unreachable!(),
             };
-            disconnect_peripheral(&peripheral).await;
+            let _ = disconnect_peripheral(&peripheral).await;
             let _ = ready.send(Err(error));
             return;
         }
@@ -220,7 +285,7 @@ async fn worker(
         chars.iter().find(|c| c.uuid == NUS_RX).cloned(),
         chars.iter().find(|c| c.uuid == NUS_TX).cloned(),
     ) else {
-        disconnect_peripheral(&peripheral).await;
+        let _ = disconnect_peripheral(&peripheral).await;
         let _ = ready.send(Err(Error::Protocol(
             "device has no Nordic UART characteristics".into(),
         )));
@@ -230,25 +295,29 @@ async fn worker(
         .await
         .and_then(|r| r.map_err(ble_err))
     {
-        disconnect_peripheral(&peripheral).await;
+        let _ = disconnect_peripheral(&peripheral).await;
         let _ = ready.send(Err(e));
         return;
     }
     diag::log("ble", "subscribed to notifications; ready");
     if cancel.load(Ordering::SeqCst) {
-        disconnect_peripheral(&peripheral).await;
+        let _ = disconnect_peripheral(&peripheral).await;
         let _ = ready.send(Err(Error::cancelled()));
         return;
     }
     if ready.send(Ok(name)).is_err() {
-        disconnect_peripheral(&peripheral).await;
+        let _ = disconnect_peripheral(&peripheral).await;
         return;
     }
 
     // `recv` blocks this thread, which is fine: it has no other work.
     while let Ok(job) = jobs.recv() {
         // Forget anything left over from an earlier, timed-out request.
-        while notifications.next().now_or_never().flatten().is_some() {}
+        for _ in 0..1024 {
+            if notifications.next().now_or_never().flatten().is_none() {
+                break;
+            }
+        }
         let mut reader = FrameReader::new();
         let result = if job.cleanup {
             tokio::time::timeout(
@@ -286,7 +355,7 @@ async fn worker(
         }
     }
     diag::log("ble", "closing; disconnecting");
-    disconnect_peripheral(&peripheral).await;
+    let _ = disconnect_peripheral(&peripheral).await;
 }
 
 async fn exchange(
@@ -360,7 +429,7 @@ async fn open() -> Result<(Peripheral, String)> {
     })
     .await
     .unwrap_or(Err(Error::NoDevice));
-    let _ = bounded(adapter.stop_scan()).await;
+    bounded(adapter.stop_scan()).await?.map_err(ble_err)?;
     let (p, name) = found?;
     diag::log("ble", format!("found {name}; connecting"));
     crate::progress::stage(format!("Found {name}, connecting"));
@@ -417,7 +486,7 @@ async fn scan_names(wait: Duration) -> Result<Vec<String>> {
 
 async fn connect_peripheral(p: Peripheral, name: String) -> Result<(Peripheral, String)> {
     if let Err(e) = bounded(p.connect()).await.and_then(|r| r.map_err(ble_err)) {
-        disconnect_peripheral(&p).await;
+        let _ = disconnect_peripheral(&p).await;
         return Err(e);
     }
     diag::log("ble", "connected; discovering services");
@@ -426,7 +495,7 @@ async fn connect_peripheral(p: Peripheral, name: String) -> Result<(Peripheral, 
         .await
         .and_then(|r| r.map_err(ble_err))
     {
-        disconnect_peripheral(&p).await;
+        let _ = disconnect_peripheral(&p).await;
         return Err(e);
     }
     diag::log("ble", "services discovered");
@@ -542,5 +611,26 @@ mod tests {
         assert!(rt
             .block_on(bounded_for(Duration::from_secs(1), cancelled(&cancel)))
             .is_ok());
+    }
+
+    #[test]
+    fn release_admission_excludes_overlapping_workers() {
+        let admission = Admission::default();
+        let mut first = admission.acquire().unwrap();
+        assert!(admission.acquire().is_err());
+        first.clean = true;
+        drop(first);
+        let mut next = admission.acquire().unwrap();
+        next.clean = true;
+    }
+
+    #[test]
+    fn uncertain_release_quarantines_future_connections() {
+        let admission = Admission::default();
+        let permit = admission.acquire().unwrap();
+        drop(permit);
+        assert!(admission.quarantined.load(Ordering::SeqCst));
+        assert!(admission.acquire().is_err());
+        assert!(admission.acquire().is_err());
     }
 }
