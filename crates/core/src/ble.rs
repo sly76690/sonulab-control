@@ -71,6 +71,12 @@ struct Permit<'a> {
     clean: bool,
 }
 
+impl Permit<'_> {
+    fn set_clean(&mut self, clean: bool) {
+        self.clean = clean;
+    }
+}
+
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
         if !self.clean {
@@ -163,7 +169,7 @@ impl BleTransport {
     pub fn connect_cancellable(cancel: Arc<AtomicBool>) -> Result<Self> {
         let mut permit = BLE_ADMISSION.acquire()?;
         // A failed thread spawn has not touched the adapter.
-        permit.clean = true;
+        permit.set_clean(true);
         let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<String>>();
         let worker = std::thread::Builder::new()
@@ -172,14 +178,14 @@ impl BleTransport {
                 // Move the entire RAII permit, not just its clean field, into the worker.
                 let mut permit = permit;
                 // A panic after touching the adapter leaves release uncertain.
-                permit.clean = false;
+                permit.set_clean(false);
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
                     Ok(rt) => rt,
                     Err(e) => {
-                        permit.clean = true;
+                        permit.set_clean(true);
                         let _ = ready_tx.send(Err(ble_err(e)));
                         return;
                     }
@@ -187,7 +193,7 @@ impl BleTransport {
                 rt.block_on(worker(jobs_rx, ready_tx, cancel));
                 drop(rt);
                 // Failed disconnects have already latched quarantine.
-                permit.clean = !BLE_ADMISSION.quarantined.load(Ordering::SeqCst);
+                permit.set_clean(!BLE_ADMISSION.quarantined.load(Ordering::SeqCst));
             })
             .map_err(Error::Io)?;
         // The advertised name is only needed to decide what to connect to; wait for "ready".
@@ -642,10 +648,10 @@ mod tests {
         let admission = Admission::default();
         let mut first = admission.acquire().unwrap();
         assert!(admission.acquire().is_err());
-        first.clean = true;
+        first.set_clean(true);
         drop(first);
         let mut next = admission.acquire().unwrap();
-        next.clean = true;
+        next.set_clean(true);
     }
 
     #[test]
