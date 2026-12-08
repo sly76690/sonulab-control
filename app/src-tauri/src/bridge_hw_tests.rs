@@ -123,13 +123,13 @@
         ));
         let tree = client.browse("root\\app\\reverb").unwrap();
         let original = tree.get(mix).unwrap().value.clone();
-        let st = AppState(Mutex::new(Some(Session {
+        let st = AppState::from_session(Some(Session {
             client,
             tree,
             source: "usb".into(),
             editing: true,
             broken: false,
-        })));
+        }));
         let restore = |st: &AppState| {
             let mut g = st.0.lock().unwrap();
             let s = g.as_mut().unwrap();
@@ -204,13 +204,13 @@
             .iter()
             .map(|t| tree.get(t).unwrap().value.clone())
             .collect();
-        let st = AppState(Mutex::new(Some(Session {
+        let st = AppState::from_session(Some(Session {
             client,
             tree,
             source: "usb".into(),
             editing: true,
             broken: false,
-        })));
+        }));
         let shared = Shared::default();
         shared.set_rules(
             targets

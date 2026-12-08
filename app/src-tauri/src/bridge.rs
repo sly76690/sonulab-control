@@ -480,13 +480,13 @@ mod tests {
             SimDevice::from_browse(include_str!("../../../tests/fixtures/pro_tree.txt")).unwrap(),
         ));
         let tree = client.browse("root").unwrap();
-        AppState(Mutex::new(Some(Session {
+        AppState::from_session(Some(Session {
             client,
             tree,
             source: "sim".into(),
             editing,
             broken: false,
-        })))
+        }))
     }
 
     fn rule(cc: u8, target: &str, min: f64, max: f64) -> BridgeRule {
@@ -612,7 +612,7 @@ mod tests {
         shared.set_rules(vec![rule(40, "root\\sys\\key", 0.0, 100.0)]);
         shared.on_message(&[0xB0, 40, 127]);
         assert!(run(&shared, &st).iter().any(|o| matches!(o, Out::Error(_))));
-        assert!(AppState(Mutex::new(None)).0.lock().unwrap().is_none());
+        assert!(AppState::from_session(None).0.lock().unwrap().is_none());
     }
 
     /// A session on the simulator (reporting itself as `source`) that counts the frames sent to it.
@@ -630,13 +630,13 @@ mod tests {
         let mut client: Client<crate::Boxed> = Client::new(Box::new(Counting(sim, n.clone())));
         let tree = client.browse("root").unwrap();
         n.store(0, Ordering::SeqCst);
-        let st = AppState(Mutex::new(Some(Session {
+        let st = AppState::from_session(Some(Session {
             client,
             tree,
             source: source.into(),
             editing: true,
             broken: false,
-        })));
+        }));
         (st, n)
     }
 
@@ -903,7 +903,7 @@ mod tests {
 
     #[test]
     fn without_a_pedal_rules_pass_and_a_waiting_cc_reports_not_connected() {
-        let none = AppState(Mutex::new(None));
+        let none = AppState::from_session(None);
         assert!(check_rules(&none, &[rule(1, "root\\anything", 0.0, 1.0)]).is_ok());
         let shared = Shared::default();
         shared.set_rules(vec![rule(40, "root\\app\\delay\\fdbk", 0.0, 100.0)]);

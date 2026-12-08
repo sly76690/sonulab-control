@@ -20,7 +20,68 @@ pub(crate) struct Session {
 }
 
 #[derive(Default)]
-pub(crate) struct AppState(pub(crate) Mutex<Option<Session>>);
+pub(crate) struct AppState(pub(crate) Mutex<Option<Session>>, Mutex<Lifecycle>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Phase {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
+/// Tokens are never reused, including after a failed open or a disconnect.
+#[derive(Default)]
+struct Lifecycle {
+    generation: u64,
+    phase: Phase,
+}
+
+impl Lifecycle {
+    fn advance(&mut self, phase: Phase) -> Result<u64, String> {
+        // Connected can only be reached by completion of the current open.
+        if phase == Phase::Connected {
+            return Err("invalid session transition".into());
+        }
+        let next = self
+            .generation
+            .checked_add(1)
+            .ok_or("session generation exhausted")?;
+        self.generation = next;
+        self.phase = phase;
+        Ok(next)
+    }
+
+    fn complete(&mut self, generation: u64, succeeded: bool) -> Result<(), String> {
+        if generation != self.generation || self.phase != Phase::Connecting {
+            return Err("obsolete session result".into());
+        }
+        self.phase = if succeeded {
+            Phase::Connected
+        } else {
+            Phase::Disconnected
+        };
+        Ok(())
+    }
+}
+
+impl AppState {
+    #[cfg(test)]
+    pub(crate) fn from_session(session: Option<Session>) -> Self {
+        let phase = if session.is_some() {
+            Phase::Connected
+        } else {
+            Phase::Disconnected
+        };
+        Self(
+            Mutex::new(session),
+            Mutex::new(Lifecycle {
+                generation: 0,
+                phase,
+            }),
+        )
+    }
+}
 
 #[derive(Serialize)]
 pub(crate) struct NodeDto {
@@ -133,15 +194,34 @@ pub(crate) fn connect_in(
     source: &str,
     address: Option<&str>,
 ) -> Result<Snapshot, String> {
-    // Release any previous session first: the pedal (BLE) accepts only one connection.
-    poll.0.fetch_add(1, Ordering::SeqCst);
-    let old = state.0.lock().map_err(err)?.take();
-    close_session(old);
+    connect_with(state, poll, || open_session(source, address))
+}
 
-    let (session, snapshot) = open_session(source, address).inspect_err(|e| {
+/// Injection seam for deterministic lifecycle tests; production uses the real opener.
+fn connect_with(
+    state: &AppState,
+    poll: &TunerPoll,
+    open: impl FnOnce() -> Result<(Session, Snapshot), String>,
+) -> Result<Snapshot, String> {
+    poll.0.fetch_add(1, Ordering::SeqCst);
+    // Always acquire lifecycle before session. Never hold lifecycle across open or cleanup.
+    let (generation, old) = {
+        let mut lifecycle = state.1.lock().map_err(err)?;
+        let mut session = state.0.lock().map_err(err)?;
+        let generation = lifecycle.advance(Phase::Connecting)?;
+        (generation, session.take())
+    };
+    close_session(old);
+    let result = open().inspect_err(|e| {
         stomp_core::diag::log("conn", format!("connect failed: {e}"));
-    })?;
-    *state.0.lock().map_err(err)? = Some(session);
+    });
+    let mut lifecycle = state.1.lock().map_err(err)?;
+    let mut slot = state.0.lock().map_err(err)?;
+    // Validate before publishing either success or failure. Stale sessions are simply
+    // dropped: no cleanup writes may be sent by an obsolete connection attempt.
+    lifecycle.complete(generation, result.is_ok())?;
+    let (session, snapshot) = result?;
+    *slot = Some(session);
     Ok(snapshot)
 }
 
@@ -416,7 +496,125 @@ pub async fn disconnect<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
 }
 
 pub(crate) fn disconnect_in(state: &AppState) -> Result<(), String> {
-    let old = state.0.lock().map_err(err)?.take();
+    let old = {
+        let mut lifecycle = state.1.lock().map_err(err)?;
+        let mut session = state.0.lock().map_err(err)?;
+        lifecycle.advance(Phase::Disconnected)?;
+        session.take()
+    };
     close_session(old); // skips the tuner-off write when the link is known to be dead
     Ok(())
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::sync::{mpsc, Arc};
+
+    #[test]
+    fn transitions_require_current_connecting_generation() {
+        let mut lifecycle = Lifecycle::default();
+        assert!(lifecycle.complete(0, true).is_err());
+        assert!(lifecycle.advance(Phase::Connected).is_err());
+        assert_eq!(lifecycle.generation, 0);
+        assert_eq!(lifecycle.phase, Phase::Disconnected);
+        let first = lifecycle.advance(Phase::Connecting).unwrap();
+        lifecycle.complete(first, true).unwrap();
+        assert_eq!(lifecycle.phase, Phase::Connected);
+        assert!(lifecycle.complete(first, false).is_err());
+        let disconnected = lifecycle.advance(Phase::Disconnected).unwrap();
+        assert!(disconnected > first);
+        assert!(lifecycle.complete(first, true).is_err());
+        let second = lifecycle.advance(Phase::Connecting).unwrap();
+        lifecycle.complete(second, false).unwrap();
+        assert_eq!(lifecycle.phase, Phase::Disconnected);
+        assert!(second > disconnected);
+    }
+
+    #[test]
+    fn exhausted_generation_never_wraps_or_changes_state() {
+        let mut lifecycle = Lifecycle {
+            generation: u64::MAX,
+            phase: Phase::Connected,
+        };
+        assert!(lifecycle.advance(Phase::Disconnected).is_err());
+        assert_eq!(lifecycle.generation, u64::MAX);
+        assert_eq!(lifecycle.phase, Phase::Connected);
+    }
+
+    // Channels gate the real publication path after generation allocation, with no sleeps.
+    fn late_open(replacement: bool, failure: bool) {
+        let state = Arc::new(AppState::default());
+        let worker_state = state.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            connect_with(&worker_state, &TunerPoll::default(), || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                if failure {
+                    Err("old open failed".into())
+                } else {
+                    open_session("sim", None)
+                }
+            })
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let old_generation = state.1.lock().unwrap().generation;
+        disconnect_in(&state).unwrap();
+        if replacement {
+            connect_in(&state, &TunerPoll::default(), "sim", None).unwrap();
+            with_state(&state, |s| set_editing_in(s, false)).unwrap();
+        }
+        let current_generation = state.1.lock().unwrap().generation;
+        assert!(current_generation > old_generation);
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            worker.join().unwrap().err().unwrap(),
+            "obsolete session result"
+        );
+        let lifecycle = state.1.lock().unwrap();
+        assert_eq!(lifecycle.generation, current_generation);
+        assert_eq!(
+            lifecycle.phase,
+            if replacement {
+                Phase::Connected
+            } else {
+                Phase::Disconnected
+            }
+        );
+        let slot = state.0.lock().unwrap();
+        assert_eq!(slot.is_some(), replacement);
+        if let Some(session) = slot.as_ref() {
+            assert!(!session.editing);
+            assert!(require_editing(session).is_err());
+        }
+    }
+
+    #[test]
+    fn disconnect_rejects_late_success() {
+        late_open(false, false);
+    }
+
+    #[test]
+    fn replacement_rejects_late_success_without_changing_edit_lock() {
+        late_open(true, false);
+    }
+
+    #[test]
+    fn replacement_rejects_late_failure() {
+        late_open(true, true);
+    }
+
+    #[test]
+    fn failed_open_and_repeated_disconnect_allow_fresh_session() {
+        let state = AppState::default();
+        assert!(connect_in(&state, &TunerPoll::default(), "invalid", None).is_err());
+        assert_eq!(state.1.lock().unwrap().phase, Phase::Disconnected);
+        disconnect_in(&state).unwrap();
+        disconnect_in(&state).unwrap();
+        connect_in(&state, &TunerPoll::default(), "sim", None).unwrap();
+        assert_eq!(state.1.lock().unwrap().generation, 4);
+        assert_eq!(state.1.lock().unwrap().phase, Phase::Connected);
+    }
 }
