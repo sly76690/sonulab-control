@@ -26,11 +26,20 @@ const STORE_POLL_EVERY: std::time::Duration = std::time::Duration::from_millis(1
 pub trait Transport {
     /// Send `lines` as one frame and return the response frame's text (NUL removed).
     fn request(&mut self, lines: &[String]) -> Result<String>;
+
+    /// Reserved cleanup operation, invoked only on a detached, healthy session.
+    fn cleanup_tuner_off(&mut self) -> Result<String> {
+        self.request(&[write_line(crate::policy::TUNER_ON, &Value::String("OFF".into()))])
+    }
 }
 
 impl<T: Transport + ?Sized> Transport for Box<T> {
     fn request(&mut self, lines: &[String]) -> Result<String> {
         (**self).request(lines)
+    }
+
+    fn cleanup_tuner_off(&mut self) -> Result<String> {
+        (**self).cleanup_tuner_off()
     }
 }
 
@@ -61,6 +70,13 @@ impl<T: Transport> Client<T> {
 
     pub fn into_inner(self) -> T {
         self.transport
+    }
+
+    /// Best-effort cleanup; no general cancellation bypass is exposed.
+    pub fn cleanup_tuner_off(&mut self) -> Result<()> {
+        let reply = self.transport.cleanup_tuner_off()?;
+        write_reply(&reply, crate::policy::TUNER_ON)?;
+        Ok(())
     }
 
     /// Read a single node value.

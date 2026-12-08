@@ -245,6 +245,8 @@ class AppStore {
   /** Docked editor height in px once dragged (null = fill the space). Session-only. */
   editorHeight = $state<number | null>(null);
   
+  #generation = 0;
+  #disconnecting = false;
   #lock: Promise<void> = Promise.resolve();
   #pending = new Map<string, Pending>();
   /** When each node was last written, kept after confirmation so throttling spans drags. */
@@ -275,6 +277,8 @@ class AppStore {
   supportedSources = $state<string[]>(["usb", "ble", "wifi"]);
 
   async connect(source: api.Source, address?: string) {
+    if (this.#disconnecting || this.status === "connecting") return;
+    const generation = ++this.#generation;
     this.#connAddress = address;
     this.status = "connecting";
     this.connectingSource = source;
@@ -284,6 +288,7 @@ class AppStore {
     this.connectHeard = Date.now();
     const off = await api
       .onConnectProgress((p) => {
+        if (generation !== this.#generation) return;
         this.connectHeard = Date.now();
         if (p.stage !== undefined) {
           this.connectStage = p.stage;
@@ -293,7 +298,9 @@ class AppStore {
       })
       .catch(() => () => {});
     try {
+      if (generation !== this.#generation) return;
       const snap = await api.connect(source, address);
+      if (generation !== this.#generation) return;
       const tree = new Tree(snap.nodes);
       this.source = snap.source;
       this.name = snap.name;
@@ -309,13 +316,16 @@ class AppStore {
       this.status = "connected";
       this.#startPolling();
     } catch (e) {
+      if (generation !== this.#generation) return;
       this.status = "idle";
       this.error = e instanceof Error ? e.message : String(e);
     } finally {
       off();
-      this.connectingSource = null;
-      this.connectStage = "";
-      this.connectBytes = 0;
+      if (generation === this.#generation) {
+        this.connectingSource = null;
+        this.connectStage = "";
+        this.connectBytes = 0;
+      }
     }
   }
 
@@ -361,6 +371,11 @@ class AppStore {
   }
 
   async disconnect() {
+    if (this.#disconnecting) return;
+    this.#disconnecting = true;
+    ++this.#generation;
+    this.#busy = false;
+    this.tree = null;
     this.#stopPolling();
     this.#clearPending();
     this.editing = false;
@@ -375,7 +390,7 @@ class AppStore {
     this.deleteDialog = null;
     this.#tl.stopTunerPoll();
     this.#tl.stopLive();
-    if (this.bridgeOn) await this.stopBridge();
+    await this.stopBridge();
     this.view = "main";
     this.settingsSection = 0;
     this.editorHeight = null;
@@ -384,6 +399,10 @@ class AppStore {
     this.status = "idle";
     this.tree = null;
     this.selected = null;
+    this.connectingSource = null;
+    this.connectStage = "";
+    this.connectBytes = 0;
+    this.#disconnecting = false;
   }
 
   /** Saving writes the current preset slot; allowed on every connection (the pedal is read back after). */
@@ -522,16 +541,20 @@ class AppStore {
 
   /** Run one preset/chain operation at a time; extra requests while busy are ignored. */
   async #exclusive(fn: () => Promise<void>): Promise<boolean> {
-    if (this.busy) return false;
+    if (this.busy || !this.tree || this.#disconnecting) return false;
+    const generation = this.#generation;
     this.busy = true;
     try {
       await this.#lock;
+      if (generation !== this.#generation) return false;
       await fn();
     } finally {
-      this.busy = false;
-      this.#lastExclusiveEnd = Date.now();
+      if (generation === this.#generation) {
+        this.busy = false;
+        this.#lastExclusiveEnd = Date.now();
+      }
     }
-    return true;
+    return generation === this.#generation;
   }
 
   /** Apply device-reported changes to the tree. */
@@ -544,14 +567,18 @@ class AppStore {
     if (!tree || tree.get("root\\app\\preset")?.value === name) return;
     if (!(await this.confirmDiscard("switch", name))) return;
     await this.#exclusive(async () => {
+      const generation = this.#generation;
       const previous = tree.get("root\\app\\preset")?.value;
       this.#showValue(tree, "root\\app\\preset", name);
       try {
         this.#clearPending();
-        this.#applyChanges(await api.selectPreset(name));
+        const changes = await api.selectPreset(name);
+        if (generation !== this.#generation) return;
+        this.#applyChanges(changes);
         this.dirty = false;
         this.#resetHistory();
       } catch (e) {
+        if (generation !== this.#generation) return;
         this.#showValue(tree, "root\\app\\preset", previous);
         this.writeError = e instanceof Error ? e.message : String(e);
       }
@@ -567,12 +594,16 @@ class AppStore {
     const previous = tree?.get(path)?.value;
     if (!tree || previous === name) return;
     await this.#exclusive(async () => {
+      const generation = this.#generation;
       this.#showValue(tree, path, name);
       try {
-        this.#applyChanges(await api.selectModel(path, name));
+        const changes = await api.selectModel(path, name);
+        if (generation !== this.#generation) return;
+        this.#applyChanges(changes);
         this.dirty = true;
         if (!this.#undo.replaying) { this.history.record(path, previous, name, pathLabel(tree, path)); this.#undo.recorded(); }
       } catch (e) {
+        if (generation !== this.#generation) return;
         this.#showValue(tree, path, previous);
         this.writeError = e instanceof Error ? e.message : String(e);
       }
@@ -608,9 +639,11 @@ class AppStore {
     const value = chainToValue(next);
     const before = tree.get(ROUTER)!.value;
     return this.#exclusive(async () => {
+      const generation = this.#generation;
       this.#showValue(tree, ROUTER, value);
       try {
         const changes = await api.setChain(value);
+        if (generation !== this.#generation) return;
         this.#applyChanges(changes);
         // The echo is not proof: the firmware enforces fixed slots and reverts such writes.
         // The backend reads the router back, so what it reports is what the pedal holds.
@@ -624,6 +657,7 @@ class AppStore {
         this.#recordChain(before, value);
         then?.();
       } catch (e) {
+        if (generation !== this.#generation) return;
         this.#showValue(tree, ROUTER, before);
         this.writeError = e instanceof Error ? e.message : String(e);
       }
@@ -780,13 +814,16 @@ class AppStore {
     if (!(await this.#undo.bringBackEdits())) return false;
     let ok = false;
     await this.#exclusive(async () => {
+      const generation = this.#generation;
       try {
         await api.savePreset();
+        if (generation !== this.#generation) return;
         this.dirty = false;
         this.#undo.saved();
         ok = true;
         this.notice = this.source === "sim" ? t("editor.msg.savedSim") : t("editor.msg.savedPedal");
       } catch (e) {
+        if (generation !== this.#generation) return;
         this.writeError = e instanceof Error ? e.message : String(e);
       }
     });
@@ -848,13 +885,17 @@ class AppStore {
     }
     let ok = false;
     await this.#exclusive(async () => {
+      const generation = this.#generation;
       try {
-        this.#applyChanges(await api.storePreset(clean, d.slot, !d.copyOf));
+        const changes = await api.storePreset(clean, d.slot, !d.copyOf);
+        if (generation !== this.#generation) return;
+        this.#applyChanges(changes);
         this.dirty = false;
         this.#resetHistory();
         ok = true;
         this.notice = d.copyOf ? t("editor.msg.savedAs", { from: d.copyOf, name: clean }) : t("editor.msg.created", { name: clean });
       } catch (e) {
+        if (generation !== this.#generation) return;
         this.writeError = e instanceof Error ? e.message : String(e);
       }
     });
@@ -881,10 +922,14 @@ class AppStore {
     if (block) return block;
     let err: string | null = null;
     const ran = await this.#exclusive(async () => {
+      const generation = this.#generation;
       try {
-        this.#applyChanges(await api.uploadIr(slot, name, id, onProgress));
+        const changes = await api.uploadIr(slot, name, id, onProgress);
+        if (generation !== this.#generation) return;
+        this.#applyChanges(changes);
         this.notice = t("editor.msg.sentIr", { name });
       } catch (e) {
+        if (generation !== this.#generation) return;
         err = e instanceof Error ? e.message : String(e);
       }
     });
@@ -903,11 +948,15 @@ class AppStore {
       : undefined;
     let ok = false;
     await this.#exclusive(async () => {
+      const generation = this.#generation;
       try {
-        this.#applyChanges(await api.deletePreset(d.slot));
+        const changes = await api.deletePreset(d.slot);
+        if (generation !== this.#generation) return;
+        this.#applyChanges(changes);
         ok = true;
         this.notice = t("editor.msg.deleted", { name: d.name });
       } catch (e) {
+        if (generation !== this.#generation) return;
         this.writeError = e instanceof Error ? e.message : String(e);
       }
     });
@@ -927,11 +976,15 @@ class AppStore {
     if (blocked) { this.notice = blocked; return; }
     if (!ctl || !this.tree) return;
     await this.#exclusive(async () => {
+      const generation = this.#generation;
       try {
-        this.#applyChanges(await api.assignKnob(ctl, target));
+        const changes = await api.assignKnob(ctl, target);
+        if (generation !== this.#generation) return;
+        this.#applyChanges(changes);
         this.dirty = true;
         this.#undo.unrecorded();
       } catch (e) {
+        if (generation !== this.#generation) return;
         this.writeError = e instanceof Error ? e.message : String(e);
       }
     });
@@ -944,11 +997,15 @@ class AppStore {
     if (blocked) { this.notice = blocked; return; }
     if (!this.tree) return;
     await this.#exclusive(async () => {
+      const generation = this.#generation;
       try {
-        this.#applyChanges(await api.assignController(ctl, link));
+        const changes = await api.assignController(ctl, link);
+        if (generation !== this.#generation) return;
+        this.#applyChanges(changes);
         this.dirty = true;
         this.#undo.unrecorded();
       } catch (e) {
+        if (generation !== this.#generation) return;
         this.writeError = e instanceof Error ? e.message : String(e);
       }
     });
@@ -962,10 +1019,14 @@ class AppStore {
     if (blocked) { this.notice = blocked; return; }
     if (!(await this.confirmDiscard("reorder"))) return;
     await this.#exclusive(async () => {
+      const generation = this.#generation;
       try {
-        this.#applyChanges(await api.swapPresets(a, b));
+        const changes = await api.swapPresets(a, b);
+        if (generation !== this.#generation) return;
+        this.#applyChanges(changes);
         this.dirty = false;
       } catch (e) {
+        if (generation !== this.#generation) return;
         this.writeError = e instanceof Error ? e.message : String(e);
       }
     });
@@ -981,8 +1042,10 @@ class AppStore {
     if (blocked) { this.notice = blocked; return; }
     const sent = kind === "pc" ? `PC ${number} on channel ${channel}` : `CC ${number} = ${value} on channel ${channel}`;
     await this.#exclusive(async () => {
+      const generation = this.#generation;
       try {
         const r = await api.sendMidi(kind, channel, number, value);
+        if (generation !== this.#generation) return;
         this.#applyChanges(r.changes);
         if (r.changes.some((c) => affectsPreset(c.path))) {
           const switched = r.changes.some((c) => c.path === "root\\app\\preset");
@@ -991,6 +1054,7 @@ class AppStore {
         }
         this.midiLog = [{ sent, note: r.note }, ...this.midiLog].slice(0, 20);
       } catch (e) {
+        if (generation !== this.#generation) return;
         this.writeError = e instanceof Error ? e.message : String(e);
       }
     });
@@ -1005,10 +1069,14 @@ class AppStore {
     if (blocked) { this.notice = blocked; return; }
     if (!(await this.confirmDiscard("reorder"))) return;
     await this.#exclusive(async () => {
+      const generation = this.#generation;
       try {
-        this.#applyChanges(await api.movePreset(from, to));
+        const changes = await api.movePreset(from, to);
+        if (generation !== this.#generation) return;
+        this.#applyChanges(changes);
         this.dirty = false;
       } catch (e) {
+        if (generation !== this.#generation) return;
         this.writeError = e instanceof Error ? e.message : String(e);
       }
     });
@@ -1156,11 +1224,13 @@ class AppStore {
   async #send(tree: Tree, path: string, p: Pending) {
     const sent = p.latest;
     p.inflight = true;
+    const generation = this.#generation;
     await this.#lock;
+    if (generation !== this.#generation || this.tree !== tree || this.#pending.get(path) !== p) return;
     this.#lastSent.set(path, Date.now());
     try {
       const reply = await api.writeValue(path, sent);
-      if (this.tree !== tree || this.#pending.get(path) !== p) return; // disconnected or reset
+      if (generation !== this.#generation || this.tree !== tree || this.#pending.get(path) !== p) return; // disconnected or reset
       p.inflight = false;
       p.confirmed = reply.value;
       if (affectsPreset(path)) this.dirty = true;
@@ -1170,7 +1240,7 @@ class AppStore {
       if (affectsPreset(path) && !this.#undo.replaying) { this.history.record(path, p.origin, reply.value, pathLabel(tree, path)); this.#undo.recorded(); }
       this.#notifyIdle();
     } catch (e) {
-      if (this.tree !== tree || this.#pending.get(path) !== p) return;
+      if (generation !== this.#generation || this.tree !== tree || this.#pending.get(path) !== p) return;
       if (p.timer) clearTimeout(p.timer);
       this.#pending.delete(path);
       this.#showValue(tree, path, p.confirmed);
@@ -1204,19 +1274,22 @@ class AppStore {
     if (this.#busy || !this.tree || this.view === "tuner" || this.view === "live") return;
     if (typeof document !== "undefined" && document.hidden) return; // nobody is looking: leave the link alone
     this.#busy = true;
+    const generation = this.#generation;
     const started = Date.now();
     try {
       const fetched = await api.refresh();
+      if (generation !== this.#generation) return;
       // The reply describes the device as of the request. Drop values for anything written since
       // (they would roll a fresh edit back), and the whole batch if a preset/chain operation ran.
       if (this.busy || this.#lastExclusiveEnd >= started) return;
       const changes = fetched.filter((c) => !this.#pending.has(c.path) && (this.#lastSent.get(c.path) ?? 0) < started);
       if (this.tree?.apply(changes)) this.rev++;
     } catch (e) {
+      if (generation !== this.#generation) return;
       this.error = t("editor.msg.lostConnection", { why: e instanceof Error ? e.message : String(e) });
       await this.disconnect();
     } finally {
-      this.#busy = false;
+      if (generation === this.#generation) this.#busy = false;
     }
   }
 }

@@ -134,6 +134,10 @@ impl<T> Logged<T> {
 }
 
 impl<T: Transport> Transport for Logged<T> {
+    fn cleanup_tuner_off(&mut self) -> Result<String> {
+        self.inner.cleanup_tuner_off()
+    }
+
     fn request(&mut self, lines: &[String]) -> Result<String> {
         if !enabled() {
             return self.inner.request(lines);

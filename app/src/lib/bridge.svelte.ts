@@ -23,6 +23,8 @@ export class MidiBridge {
   /** The rule being learned: the next CC seen on the port fills in its channel and CC. */
   learn = $state<number | null>(null);
   #off: (() => void) | null = null;
+  #generation = 0;
+  #starting = false;
   #host: BridgeHost;
   constructor(host: BridgeHost) { this.#host = host; }
 
@@ -53,12 +55,16 @@ export class MidiBridge {
     this.#save();
   }
   async start() {
-    if (!this.#host.connected() || this.on) return;
+    if (!this.#host.connected() || this.on || this.#starting) return;
+    const generation = ++this.#generation;
+    this.#starting = true;
+    const current = () => generation === this.#generation && this.#host.connected();
     this.error = "";
     try {
-      this.#off = await api.bridgeStart(this.off, this.#dto(), {
-        change: (c) => this.#host.applyChanges(c),
+      const off = await api.bridgeStart(this.off, this.#dto(), {
+        change: (c) => { if (current()) this.#host.applyChanges(c); },
         seen: (s) => {
+          if (!current()) return;
           this.seen = s;
           if (this.learn !== null && this.rules[this.learn]) {
             const rules = this.rules.map((r, i) => (i === this.learn ? { ...r, channel: s.channel, cc: s.cc } : r));
@@ -66,15 +72,21 @@ export class MidiBridge {
             void this.setRules(rules);
           }
         },
-        error: (m) => (this.error = m),
-        skipped: (p) => (this.error = `Could not open: ${p.join(", ")}`),
+        error: (m) => { if (current()) this.error = m; },
+        skipped: (p) => { if (current()) this.error = `Could not open: ${p.join(", ")}`; },
       });
+      if (!current()) { off(); return; }
+      this.#off = off;
       this.on = true;
     } catch (e) {
-      this.error = e instanceof Error ? e.message : String(e);
+      if (current()) this.error = e instanceof Error ? e.message : String(e);
+    } finally {
+      if (generation === this.#generation) this.#starting = false;
     }
   }
   async stop() {
+    ++this.#generation;
+    this.#starting = false;
     this.#off?.(); this.#off = null;
     this.on = false; this.learn = null;
     try { await api.bridgeStop(); } catch (e) { this.error = e instanceof Error ? e.message : String(e); }

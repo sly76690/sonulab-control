@@ -74,6 +74,7 @@ fn ble_err<E: std::fmt::Display>(e: E) -> Error {
 
 struct Job {
     frame: Vec<u8>,
+    cleanup: bool,
     reply: mpsc::Sender<Result<String>>,
 }
 
@@ -143,16 +144,29 @@ impl Drop for BleTransport {
 
 impl Transport for BleTransport {
     fn request(&mut self, lines: &[String]) -> Result<String> {
+        self.submit(encode(lines), false)
+    }
+
+    fn cleanup_tuner_off(&mut self) -> Result<String> {
+        let line = format!("write {}:{}", crate::policy::TUNER_ON, serde_json::json!({"value": "OFF"}));
+        self.submit(encode(&[line]), true)
+    }
+}
+
+impl BleTransport {
+    fn submit(&mut self, frame: Vec<u8>, cleanup: bool) -> Result<String> {
         let (tx, rx) = mpsc::channel();
         self.jobs
             .as_ref()
             .ok_or_else(|| Error::Protocol("bluetooth closed".into()))?
             .send(Job {
-                frame: encode(lines),
+                frame,
+                cleanup,
                 reply: tx,
             })
             .map_err(|_| Error::Protocol("bluetooth connection lost".into()))?;
-        rx.recv_timeout(TOTAL_TIMEOUT + Duration::from_secs(5))
+        let timeout = if cleanup { Duration::from_secs(3) } else { TOTAL_TIMEOUT + Duration::from_secs(5) };
+        rx.recv_timeout(timeout)
             .map_err(|_| Error::Timeout)?
     }
 }
@@ -233,7 +247,12 @@ async fn worker(
         // Forget anything left over from an earlier, timed-out request.
         while notifications.next().now_or_never().flatten().is_some() {}
         let mut reader = FrameReader::new();
-        let result = {
+        let result = if job.cleanup {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                exchange(&peripheral, &rx_char, &mut notifications, &mut reader, &job.frame),
+            ).await.unwrap_or(Err(Error::Timeout))
+        } else {
             let request = tokio::time::timeout(
                 TOTAL_TIMEOUT,
                 exchange(
@@ -259,7 +278,7 @@ async fn worker(
         let _ = job.reply.send(result);
         // An untagged delayed reply cannot safely be associated with the next
         // request. Retire this link after a failed exchange; never replay writes.
-        if failed {
+        if failed || job.cleanup {
             break;
         }
     }

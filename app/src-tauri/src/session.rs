@@ -187,11 +187,22 @@ impl Transport for CancellableTransport {
         }
         self.inner.request(lines)
     }
+
+    fn cleanup_tuner_off(&mut self) -> stomp_core::Result<String> {
+        self.inner.cleanup_tuner_off()
+    }
 }
 
 /// Switch the pedal's tuner off (if on) and drop the session, releasing the connection.
 pub(crate) fn close_session(mut old: Option<Session>) {
-    tuner_off_in(old.as_mut());
+    if let Some(session) = old.as_mut().filter(|s| !s.broken) {
+        let on = session.tree.get(TUNER_ON).and_then(|n| n.value.as_str()) == Some("ON");
+        if on {
+            if let Err(e) = session.client.cleanup_tuner_off() {
+                stomp_core::diag::log("conn", format!("tuner cleanup failed: {e}"));
+            }
+        }
+    }
 }
 
 /// How long to look for the pedal on the network before suggesting a manual address.
@@ -939,5 +950,16 @@ mod lifecycle_tests {
             std::thread::yield_now();
         }
         assert_eq!(state.1.lock().unwrap().phase, Phase::Disconnected);
+    }
+
+    #[test]
+    fn cancelled_transport_rejects_normal_request_but_allows_tuner_cleanup() {
+        let flag = std::sync::Arc::new(AtomicBool::new(true));
+        let sim = SimDevice::from_browse(SIM_TREE).unwrap();
+        let mut transport = CancellableTransport { inner: Box::new(sim), cancel: flag.clone() };
+        assert!(transport.request(&["read root".into()]).is_err());
+        assert!(transport.cleanup_tuner_off().is_ok());
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(transport.request(&["read root".into()]).is_err());
     }
 }
