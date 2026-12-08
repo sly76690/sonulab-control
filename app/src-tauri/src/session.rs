@@ -130,7 +130,15 @@ pub(crate) fn with_state<T>(
     f: impl FnOnce(Option<&mut Session>) -> Result<T, String>,
 ) -> Result<T, String> {
     let mut guard = state.0.lock().map_err(err)?;
-    f(guard.as_mut())
+    let admitted = {
+        let lifecycle = state.1.lock().map_err(err)?;
+        lifecycle.phase == Phase::Connected && !lifecycle.physical_busy
+    };
+    if admitted {
+        f(guard.as_mut())
+    } else {
+        f(None)
+    }
 }
 
 /// Switch the pedal's tuner off (if on) and drop the session, releasing the connection.
@@ -206,19 +214,11 @@ fn connect_with(
     poll: &TunerPoll,
     open: impl FnOnce() -> Result<(Session, Snapshot), String>,
 ) -> Result<Snapshot, String> {
-    // Always acquire lifecycle before session. Never hold lifecycle across open or cleanup.
-    let (generation, old) = {
-        let mut lifecycle = state.1.lock().map_err(err)?;
-        if lifecycle.physical_busy {
-            return Err("transport transition in progress".into());
-        }
-        let mut session = state.0.lock().map_err(err)?;
-        let generation = lifecycle.advance(Phase::Connecting)?;
-        lifecycle.physical_busy = true;
-        poll.0.fetch_add(1, Ordering::SeqCst);
-        (generation, session.take())
-    };
-    let mut transition = PhysicalTransition(Some(state));
+    // Reserve ownership before waiting for device I/O; no lifecycle lock is
+    // held while an old request drains.
+    let (generation, mut transition) = reserve_connect(state)?;
+    poll.0.fetch_add(1, Ordering::SeqCst);
+    let old = state.0.lock().map_err(err)?.take();
     close_session(old);
     // A disconnect during replacement teardown must prevent a new open.
     {
@@ -230,8 +230,10 @@ fn connect_with(
     let result = open().inspect_err(|e| {
         stomp_core::diag::log("conn", format!("connect failed: {e}"));
     });
-    let mut lifecycle = state.1.lock().map_err(err)?;
+    // The slot is empty while the transition is reserved. Acquire it first so
+    // lifecycle remains accessible even if a command temporarily holds it.
     let mut slot = state.0.lock().map_err(err)?;
+    let mut lifecycle = state.1.lock().map_err(err)?;
     // Validate before publishing either success or failure. Stale sessions are simply
     // dropped: no cleanup writes may be sent by an obsolete connection attempt.
     lifecycle.complete(generation, result.is_ok())?;
@@ -536,23 +538,37 @@ impl Drop for PhysicalTransition<'_> {
     }
 }
 
-pub(crate) fn disconnect_in(state: &AppState) -> Result<(), String> {
-    let old = {
-        let mut lifecycle = state.1.lock().map_err(err)?;
-        if lifecycle.physical_busy {
-            // The transition owner is responsible for closing any detached transport.
-            // Invalidate publication without releasing its reservation.
-            if lifecycle.phase != Phase::Disconnecting {
-                lifecycle.advance(Phase::Disconnecting)?;
-            }
-            return Ok(());
+fn reserve_connect(state: &AppState) -> Result<(u64, PhysicalTransition<'_>), String> {
+    let mut lifecycle = state.1.lock().map_err(err)?;
+    if lifecycle.physical_busy {
+        return Err("transport transition in progress".into());
+    }
+    let generation = lifecycle.advance(Phase::Connecting)?;
+    lifecycle.physical_busy = true;
+    Ok((generation, PhysicalTransition(Some(state))))
+}
+
+fn reserve_disconnect(state: &AppState) -> Result<Option<PhysicalTransition<'_>>, String> {
+    let mut lifecycle = state.1.lock().map_err(err)?;
+    if lifecycle.physical_busy {
+        // Invalidate an existing transition without waiting for its I/O or
+        // releasing its exclusive ownership.
+        if lifecycle.phase != Phase::Disconnecting {
+            lifecycle.advance(Phase::Disconnecting)?;
         }
-        let mut session = state.0.lock().map_err(err)?;
-        lifecycle.advance(Phase::Disconnecting)?;
-        lifecycle.physical_busy = true;
-        session.take()
+        return Ok(None);
+    }
+    lifecycle.advance(Phase::Disconnecting)?;
+    lifecycle.physical_busy = true;
+    Ok(Some(PhysicalTransition(Some(state))))
+}
+
+pub(crate) fn disconnect_in(state: &AppState) -> Result<(), String> {
+    let Some(_transition) = reserve_disconnect(state)? else {
+        return Ok(());
     };
-    let _transition = PhysicalTransition(Some(state));
+    // Waiting for the old request does not lock the lifecycle.
+    let old = state.0.lock().map_err(err)?.take();
     close_session(old); // skips the tuner-off write when the link is known to be dead
     Ok(())
 }
@@ -724,5 +740,39 @@ mod lifecycle_tests {
         assert_eq!(state.1.lock().unwrap().phase, Phase::Disconnected);
         connect_in(&state, &TunerPoll::default(), "sim", None).unwrap();
         assert_eq!(state.1.lock().unwrap().phase, Phase::Connected);
+    }
+
+    #[test]
+    fn lifecycle_reservation_does_not_wait_for_session_mutex() {
+        let state = AppState::default();
+        let slot = state.0.lock().unwrap();
+        let (generation, transition) = reserve_connect(&state).unwrap();
+        assert_eq!(state.1.lock().unwrap().phase, Phase::Connecting);
+        assert!(reserve_disconnect(&state).unwrap().is_none());
+        {
+            let lifecycle = state.1.lock().unwrap();
+            assert!(lifecycle.generation > generation);
+            assert_eq!(lifecycle.phase, Phase::Disconnecting);
+            assert!(lifecycle.physical_busy);
+        }
+        assert!(reserve_connect(&state).is_err());
+        drop(slot);
+        drop(transition);
+        assert_eq!(state.1.lock().unwrap().phase, Phase::Disconnected);
+    }
+
+    #[test]
+    fn command_admission_closes_during_reserved_disconnect() {
+        let (session, _) = open_session("sim", None).unwrap();
+        let state = AppState::from_session(Some(session));
+        let transition = reserve_disconnect(&state).unwrap().unwrap();
+        // The slot has not yet been detached, but a new command must not use it.
+        assert!(with_state(&state, |s| Ok(s.is_none())).unwrap());
+        let old = state.0.lock().unwrap().take();
+        close_session(old);
+        drop(transition);
+        assert!(with_state(&state, |s| Ok(s.is_none())).unwrap());
+        connect_in(&state, &TunerPoll::default(), "sim", None).unwrap();
+        assert!(with_state(&state, |s| Ok(s.is_some())).unwrap());
     }
 }
