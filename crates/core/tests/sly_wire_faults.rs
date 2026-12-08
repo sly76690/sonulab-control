@@ -81,7 +81,8 @@ fn unterminated_frame_expires_real_idle_deadline() {
     let (release, hold) = mpsc::channel::<()>();
     let server = thread::spawn(move || {
         let _ = read_frame(&mut peer);
-        peer.write_all(b"root\\sys\\_name:{\"value\":\"partial\"}").unwrap();
+        peer.write_all(b"root\\sys\\_name:{\"value\":\"partial\"}")
+            .unwrap();
         let _ = hold.recv_timeout(WAIT);
     });
     let result = Client::new(transport).read_value(NAME);
@@ -125,7 +126,8 @@ fn dropping_socket_releases_peer_and_new_connection_is_independent() {
     let (fresh, mut peer) = pair();
     let server = thread::spawn(move || {
         assert_eq!(read_frame(&mut peer), format!("read {NAME}"));
-        peer.write_all(b"root\\sys\\_name:{\"value\":\"fresh\"}\0").unwrap();
+        peer.write_all(b"root\\sys\\_name:{\"value\":\"fresh\"}\0")
+            .unwrap();
     });
     assert_eq!(Client::new(fresh).read_value(NAME).unwrap(), json!("fresh"));
     server.join().unwrap();

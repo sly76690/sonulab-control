@@ -771,7 +771,10 @@ fn sly_r01_disconnect_waits_for_inflight_session_request() {
     let reader = std::thread::spawn(move || with_state(&reader_state, refresh_in));
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     // Deterministic proof of the lock being held during I/O.
-    assert!(matches!(state.0.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+    assert!(matches!(
+        state.0.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    ));
     let (done_tx, done_rx) = mpsc::channel();
     let closer_state = state.clone();
     let closer = std::thread::spawn(move || {
@@ -781,7 +784,10 @@ fn sly_r01_disconnect_waits_for_inflight_session_request() {
     release_tx.send(()).unwrap();
     assert!(reader.join().unwrap().is_err());
     assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
-    done_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
     closer.join().unwrap();
     assert!(state.0.lock().unwrap().is_none());
     connect_in(&state, &TunerPoll::default(), "sim", None).unwrap();
@@ -807,7 +813,10 @@ fn sly_r01_connect_guard_does_not_cancel_in_progress_connection() {
         })
     });
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(connect_guarded(&poll.1, || Ok(())).unwrap_err(), "already connecting");
+    assert_eq!(
+        connect_guarded(&poll.1, || Ok(())).unwrap_err(),
+        "already connecting"
+    );
     disconnect_in(&state).unwrap();
     assert!(state.0.lock().unwrap().is_none());
     release_tx.send(()).unwrap();

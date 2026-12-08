@@ -38,7 +38,9 @@ impl Transport for FaultTransport {
         self.requests.push(lines.to_vec());
         match self.faults.pop_front().unwrap_or(Fault::Pass) {
             Fault::TimeoutBefore => Err(Error::Timeout),
-            Fault::LinkLost => Err(io::Error::new(io::ErrorKind::BrokenPipe, "injected link loss").into()),
+            Fault::LinkLost => {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "injected link loss").into())
+            }
             Fault::Truncated => Ok(format!("{NAME}:{{\"value\":")),
             Fault::Reply(reply) => Ok(reply.into()),
             Fault::LostAcknowledgement => {
@@ -60,7 +62,9 @@ fn silent_device_returns_timeout_without_implicit_retry() {
 #[test]
 fn broken_link_is_reported_as_io_error() {
     let mut client = Client::new(FaultTransport::new([Fault::LinkLost]));
-    assert!(matches!(client.read_value(NAME), Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe));
+    assert!(
+        matches!(client.read_value(NAME), Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe)
+    );
 }
 
 #[test]
@@ -81,16 +85,22 @@ fn unrelated_reply_does_not_match_requested_path() {
 fn lost_acknowledgement_does_not_replay_write_or_confirm_cache() {
     let mut tree = Tree::from_browse(FIXTURE).unwrap();
     let before = tree.get(GATE).unwrap().value.clone();
-    let target = if before == json!("ON") { json!("OFF") } else { json!("ON") };
+    let target = if before == json!("ON") {
+        json!("OFF")
+    } else {
+        json!("ON")
+    };
     let mut client = Client::new(FaultTransport::new([Fault::LostAcknowledgement]));
-    assert!(matches!(client.write_checked(&mut tree, GATE, &target), Err(Error::Timeout)));
+    assert!(matches!(
+        client.write_checked(&mut tree, GATE, &target),
+        Err(Error::Timeout)
+    ));
     assert_eq!(tree.get(GATE).unwrap().value, before);
     let transport = client.into_inner();
     assert_eq!(transport.requests.len(), 1);
     // The device applied the write even though the client never received an acknowledgement.
     assert_eq!(Client::new(transport).read_value(GATE).unwrap(), target);
 }
-
 
 #[test]
 fn explicit_read_after_timeout_is_possible_in_fake_transport() {
