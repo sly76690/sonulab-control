@@ -38,6 +38,7 @@ pub(crate) struct Lifecycle {
     phase: Phase,
     physical_busy: bool,
     cancellation: std::sync::Arc<AtomicBool>,
+    shutting_down: bool,
 }
 
 impl Lifecycle {
@@ -83,6 +84,7 @@ impl AppState {
                 phase,
                 physical_busy: false,
             cancellation: std::sync::Arc::new(AtomicBool::new(false)),
+                shutting_down: false,
             })),
         )
     }
@@ -610,6 +612,9 @@ impl Drop for PhysicalTransition {
 
 fn reserve_connect(state: &AppState) -> Result<(u64, PhysicalTransition), String> {
     let mut lifecycle = state.1.lock().map_err(err)?;
+    if lifecycle.shutting_down {
+        return Err("application is shutting down".into());
+    }
     if lifecycle.physical_busy {
         return Err("transport transition in progress".into());
     }
@@ -621,7 +626,17 @@ fn reserve_connect(state: &AppState) -> Result<(u64, PhysicalTransition), String
 }
 
 fn reserve_disconnect(state: &AppState) -> Result<Option<PhysicalTransition>, String> {
+    reserve_disconnect_mode(state, false)
+}
+
+fn reserve_disconnect_mode(
+    state: &AppState,
+    shutdown: bool,
+) -> Result<Option<PhysicalTransition>, String> {
     let mut lifecycle = state.1.lock().map_err(err)?;
+    if shutdown {
+        lifecycle.shutting_down = true;
+    }
     if lifecycle.physical_busy {
         // Invalidate an existing transition without waiting for its I/O or
         // releasing its exclusive ownership.
@@ -655,7 +670,7 @@ pub(crate) fn disconnect_in(state: &AppState) -> Result<(), String> {
 
 /// Window callbacks must never wait for the device lock or transport Drop.
 pub(crate) fn shutdown_in(state: &AppState) -> Result<(), String> {
-    let Some(transition) = reserve_disconnect(state)? else {
+    let Some(transition) = reserve_disconnect_mode(state, true)? else {
         return Ok(());
     };
     let slot = state.0.clone();
@@ -668,6 +683,14 @@ pub(crate) fn shutdown_in(state: &AppState) -> Result<(), String> {
         })
         .map_err(err)?;
     Ok(())
+}
+
+/// Observe the completion of the already-reserved teardown. No device lock is acquired.
+pub(crate) fn shutdown_complete(state: &AppState) -> bool {
+    state.1.lock().is_ok_and(|lifecycle| {
+        lifecycle.shutting_down && !lifecycle.physical_busy
+            && lifecycle.phase == Phase::Disconnected
+    })
 }
 
 #[cfg(test)]
@@ -702,6 +725,7 @@ mod lifecycle_tests {
             phase: Phase::Connected,
             physical_busy: false,
                 cancellation: std::sync::Arc::new(AtomicBool::new(false)),
+            shutting_down: false,
         };
         assert!(lifecycle.advance(Phase::Disconnected).is_err());
         assert_eq!(lifecycle.generation, u64::MAX);
@@ -958,5 +982,34 @@ mod lifecycle_tests {
         assert!(transport.cleanup_tuner_off().is_ok());
         assert!(flag.load(Ordering::SeqCst));
         assert!(transport.request(&["read root".into()]).is_err());
+    }
+
+    #[test]
+    fn shutdown_permanently_closes_connection_admission() {
+        let state = AppState::default();
+        let transition = reserve_disconnect_mode(&state, true).unwrap().unwrap();
+        assert!(!shutdown_complete(&state));
+        assert_eq!(
+            reserve_connect(&state).err().unwrap(),
+            "application is shutting down"
+        );
+        drop(transition);
+        assert!(shutdown_complete(&state));
+        assert!(reserve_connect(&state).is_err());
+    }
+
+    #[test]
+    fn shutdown_invalidates_an_existing_connect_and_waits_for_owner() {
+        let state = AppState::default();
+        let (generation, transition) = reserve_connect(&state).unwrap();
+        assert!(reserve_disconnect_mode(&state, true).unwrap().is_none());
+        assert!(!shutdown_complete(&state));
+        {
+            let lifecycle = state.1.lock().unwrap();
+            assert!(lifecycle.generation > generation);
+            assert!(lifecycle.cancellation.load(Ordering::SeqCst));
+        }
+        drop(transition);
+        assert!(shutdown_complete(&state));
     }
 }
