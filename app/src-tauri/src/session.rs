@@ -183,7 +183,7 @@ struct CancellableTransport {
 impl Transport for CancellableTransport {
     fn request(&mut self, lines: &[String]) -> stomp_core::Result<String> {
         if self.cancel.load(Ordering::SeqCst) {
-            return Err(stomp_core::Error::Protocol("session cancelled".into()));
+            return Err(stomp_core::Error::cancelled());
         }
         self.inner.request(lines)
     }
@@ -507,10 +507,7 @@ pub(crate) fn refresh_in(session: Option<&mut Session>) -> Result<Vec<ValueChang
     let s = session.ok_or("not connected")?;
     match s.client.refresh_changes(&mut s.tree, "root\\app") {
         Ok(c) => Ok(changes(c)),
-        Err(e) => {
-            s.broken = true;
-            Err(err(e))
-        }
+        Err(e) => Err(note_link(s, e)),
     }
 }
 
@@ -548,9 +545,9 @@ pub async fn refresh_paths<R: Runtime>(
     with_session(app, move |s| refresh_paths_in(s, &paths)).await
 }
 
-/// A timeout or I/O error means the link is probably dead: remember it so cleanup does not block on it.
+/// Link failures and uncertain replies retire the session; a refused command alone does not.
 pub(crate) fn note_link(s: &mut Session, e: stomp_core::Error) -> String {
-    if matches!(e, stomp_core::Error::Timeout | stomp_core::Error::Io(_)) {
+    if e.invalidates_session() {
         s.broken = true;
     }
     err(e)

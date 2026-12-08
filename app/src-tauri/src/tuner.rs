@@ -21,8 +21,7 @@ pub(crate) fn tuner_sample_in(session: Option<&mut Session>) -> Result<TunerSamp
         .client
         .refresh_changes(&mut s.tree, "root\\settings\\tuner")
     {
-        s.broken = true;
-        return Err(err(e));
+        return Err(note_link(s, e));
     }
     let num = |p: &str| s.tree.get(p).and_then(|n| n.value.as_f64()).unwrap_or(0.0);
     let freq = num("root\\settings\\tuner\\tuner\\_freq");

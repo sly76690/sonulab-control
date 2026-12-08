@@ -120,7 +120,7 @@ impl BleTransport {
                 let _ = worker.join();
                 return Err(match outcome {
                     Ok(Err(e)) => e,
-                    _ => Error::Protocol("bluetooth thread stopped".into()),
+                    _ => Error::disconnected("bluetooth thread stopped"),
                 });
             }
         }
@@ -158,16 +158,19 @@ impl BleTransport {
         let (tx, rx) = mpsc::channel();
         self.jobs
             .as_ref()
-            .ok_or_else(|| Error::Protocol("bluetooth closed".into()))?
+            .ok_or_else(|| Error::disconnected("bluetooth closed"))?
             .send(Job {
                 frame,
                 cleanup,
                 reply: tx,
             })
-            .map_err(|_| Error::Protocol("bluetooth connection lost".into()))?;
+            .map_err(|_| Error::disconnected("bluetooth connection lost"))?;
         let timeout = if cleanup { Duration::from_secs(3) } else { TOTAL_TIMEOUT + Duration::from_secs(5) };
         rx.recv_timeout(timeout)
-            .map_err(|_| Error::Timeout)?
+            .map_err(|e| match e {
+                mpsc::RecvTimeoutError::Timeout => Error::Timeout,
+                mpsc::RecvTimeoutError::Disconnected => Error::disconnected("bluetooth worker stopped"),
+            })?
     }
 }
 
@@ -234,7 +237,7 @@ async fn worker(
     diag::log("ble", "subscribed to notifications; ready");
     if cancel.load(Ordering::SeqCst) {
         disconnect_peripheral(&peripheral).await;
-        let _ = ready.send(Err(Error::Protocol("session cancelled".into())));
+        let _ = ready.send(Err(Error::cancelled()));
         return;
     }
     if ready.send(Ok(name)).is_err() {
@@ -267,7 +270,7 @@ async fn worker(
             futures::pin_mut!(request, stop);
             match futures::future::select(stop, request).await {
                 futures::future::Either::Left(_) => {
-                    Err(Error::Protocol("session cancelled".into()))
+                    Err(Error::cancelled())
                 }
                 futures::future::Either::Right((reply, _)) => {
                     reply.unwrap_or(Err(Error::Timeout))
@@ -310,7 +313,7 @@ async fn exchange(
                 diag::log("ble", "no notification before the idle timeout");
                 return Err(Error::Timeout);
             }
-            Ok(None) => return Err(Error::Protocol("bluetooth connection lost".into())),
+            Ok(None) => return Err(Error::disconnected("bluetooth connection lost")),
             Ok(Some(n)) if n.uuid == NUS_TX => {
                 diag::log_with("ble", || format!("notification {} bytes", n.value.len()));
                 if let Some(frame) = reader.push(&n.value)?.into_iter().next() {
