@@ -592,10 +592,15 @@ fn refresh_needs_a_session_and_marks_a_dead_link() {
 }
 
 #[test]
-fn only_timeouts_and_io_errors_mark_the_link_broken() {
+fn uncertain_replies_and_link_failures_mark_the_link_broken() {
     let mut s = session();
-    assert!(note_link(&mut s, stomp_core::Error::Protocol("x".into())).contains("x"));
+    assert!(note_link(&mut s, stomp_core::Error::Rejected("locked".into())).contains("locked"));
     assert!(!s.broken);
+    note_link(&mut s, stomp_core::Error::NotFound("path".into()));
+    assert!(!s.broken);
+    assert!(note_link(&mut s, stomp_core::Error::Protocol("x".into())).contains("x"));
+    assert!(s.broken);
+    let mut s = session();
     note_link(&mut s, stomp_core::Error::Timeout);
     assert!(s.broken);
     let mut s = session();

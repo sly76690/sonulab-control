@@ -86,6 +86,15 @@ fn begin_exit<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+#[tauri::command]
+async fn request_app_exit<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    #[cfg(desktop)]
+    begin_exit(&app);
+    #[cfg(not(desktop))]
+    app.exit(0);
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     init_from_env(std::env::var("STOMPSTATION_DIAG").ok().as_deref());
@@ -112,13 +121,13 @@ pub fn run() {
             }
         })
         .on_window_event(|window, event| {
+            // The frontend owns the unsaved-edit decision on desktop. It invokes
+            // request_app_exit only after approval. Destruction is a fallback if
+            // no frontend handler was installed.
             #[cfg(desktop)]
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            if matches!(event, WindowEvent::Destroyed) {
                 let app = window.app_handle();
-                if !app.state::<ExitGate>().released.load(Ordering::SeqCst) {
-                    api.prevent_close();
-                    begin_exit(app);
-                }
+                begin_exit(app);
             }
             // Mobile teardown is best effort; the OS controls process lifetime.
             #[cfg(not(desktop))]
@@ -178,7 +187,8 @@ pub fn run() {
             updater::update_check,
             updater::update_install,
             send_midi,
-            disconnect
+            disconnect,
+            request_app_exit
         ])
         .build(tauri::generate_context!())
         .expect("error while building StompStation Control");

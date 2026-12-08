@@ -246,6 +246,7 @@ class AppStore {
   editorHeight = $state<number | null>(null);
   
   #generation = 0;
+  #connecting: Promise<void> | null = null;
   #disconnecting = false;
   #lock: Promise<void> = Promise.resolve();
   #pending = new Map<string, Pending>();
@@ -277,7 +278,22 @@ class AppStore {
   supportedSources = $state<string[]>(["usb", "ble", "wifi"]);
 
   async connect(source: api.Source, address?: string) {
-    if (this.#disconnecting || this.status === "connecting") return;
+    if (this.#disconnecting) return;
+    const requested = this.#generation;
+    if (this.#connecting) {
+      await this.#connecting;
+      if (requested !== this.#generation || this.#disconnecting || this.tree) return;
+    }
+    const task = this.#connectOnce(source, address);
+    this.#connecting = task;
+    try {
+      await task;
+    } finally {
+      if (this.#connecting === task) this.#connecting = null;
+    }
+  }
+
+  async #connectOnce(source: api.Source, address?: string) {
     const generation = ++this.#generation;
     this.#connAddress = address;
     this.status = "connecting";
@@ -390,7 +406,7 @@ class AppStore {
     this.deleteDialog = null;
     this.#tl.stopTunerPoll();
     this.#tl.stopLive();
-    await this.stopBridge();
+    await this.stopBridge().catch(() => {});
     this.view = "main";
     this.settingsSection = 0;
     this.editorHeight = null;
