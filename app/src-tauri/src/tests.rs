@@ -635,7 +635,7 @@ fn editing_lock_and_session_helpers() {
 }
 
 fn state_with_session() -> AppState {
-    AppState(Mutex::new(Some(session())))
+    AppState::from_session(Some(session()))
 }
 
 #[test]
@@ -805,8 +805,9 @@ fn sly_r01_connect_guard_does_not_cancel_in_progress_connection() {
     let worker_poll = poll.clone();
     let worker = std::thread::spawn(move || {
         connect_guarded(&worker_poll.1, || {
-            // Gate the connection before installation. This models the vulnerable
-            // interval; it does not instrument the real hardware open call.
+            // R01 characterization: gate BEFORE lifecycle admission (connect_in).
+            // No session generation exists yet; the atomic guard is not cancellation.
+            // R02-A tests gate the real opener AFTER generation allocation.
             entered_tx.send(()).unwrap();
             release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             connect_in(&worker_state, &worker_poll, "sim", None)
@@ -821,7 +822,8 @@ fn sly_r01_connect_guard_does_not_cancel_in_progress_connection() {
     assert!(state.0.lock().unwrap().is_none());
     release_tx.send(()).unwrap();
     assert!(worker.join().unwrap().is_ok());
-    // Characterization: disconnect did not invalidate the outstanding connect.
+    // Characterization retained: a connect admitted AFTER disconnect is a fresh attempt.
+    // This does not characterize an open already admitted into the lifecycle.
     assert!(state.0.lock().unwrap().is_some());
     disconnect_in(&state).unwrap();
 }
