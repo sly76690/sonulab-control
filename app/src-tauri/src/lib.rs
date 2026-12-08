@@ -66,10 +66,9 @@ pub fn run() {
             ) {
                 let app = window.app_handle();
                 app.state::<TunerPoll>().0.fetch_add(1, Ordering::SeqCst);
-                let _ = with_state(&app.state::<AppState>(), |session| {
-                    tuner_off_in(session);
-                    Ok(())
-                });
+                if let Err(e) = shutdown_in(&app.state::<AppState>()) {
+                    stomp_core::diag::log("conn", format!("shutdown scheduling failed: {e}"));
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![

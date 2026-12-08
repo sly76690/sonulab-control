@@ -13,7 +13,8 @@ use crate::frame::{encode, FrameReader};
 use btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter, WriteType};
 use btleplug::platform::{Manager, Peripheral};
 use futures::{FutureExt, StreamExt};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -88,6 +89,10 @@ pub struct BleTransport {
 impl BleTransport {
     /// Scan for the first StompStation (up to ~30 s), connect, and subscribe to replies.
     pub fn connect_first() -> Result<Self> {
+        Self::connect_cancellable(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn connect_cancellable(cancel: Arc<AtomicBool>) -> Result<Self> {
         let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<String>>();
         let worker = std::thread::Builder::new()
@@ -103,7 +108,7 @@ impl BleTransport {
                         return;
                     }
                 };
-                rt.block_on(worker(jobs_rx, ready_tx));
+                rt.block_on(worker(jobs_rx, ready_tx, cancel));
             })
             .map_err(Error::Io)?;
         // The advertised name is only needed to decide what to connect to; wait for "ready".
@@ -152,7 +157,17 @@ impl Transport for BleTransport {
     }
 }
 
-async fn worker(jobs: mpsc::Receiver<Job>, ready: mpsc::Sender<Result<String>>) {
+async fn cancelled(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn worker(
+    jobs: mpsc::Receiver<Job>,
+    ready: mpsc::Sender<Result<String>>,
+    cancel: Arc<AtomicBool>,
+) {
     let (peripheral, name) = match open().await {
         Ok(p) => p,
         Err(e) => {
@@ -203,6 +218,11 @@ async fn worker(jobs: mpsc::Receiver<Job>, ready: mpsc::Sender<Result<String>>) 
         return;
     }
     diag::log("ble", "subscribed to notifications; ready");
+    if cancel.load(Ordering::SeqCst) {
+        disconnect_peripheral(&peripheral).await;
+        let _ = ready.send(Err(Error::Protocol("session cancelled".into())));
+        return;
+    }
     if ready.send(Ok(name)).is_err() {
         disconnect_peripheral(&peripheral).await;
         return;
@@ -213,18 +233,28 @@ async fn worker(jobs: mpsc::Receiver<Job>, ready: mpsc::Sender<Result<String>>) 
         // Forget anything left over from an earlier, timed-out request.
         while notifications.next().now_or_never().flatten().is_some() {}
         let mut reader = FrameReader::new();
-        let result = tokio::time::timeout(
-            TOTAL_TIMEOUT,
-            exchange(
-                &peripheral,
-                &rx_char,
-                &mut notifications,
-                &mut reader,
-                &job.frame,
-            ),
-        )
-        .await
-        .unwrap_or(Err(Error::Timeout));
+        let result = {
+            let request = tokio::time::timeout(
+                TOTAL_TIMEOUT,
+                exchange(
+                    &peripheral,
+                    &rx_char,
+                    &mut notifications,
+                    &mut reader,
+                    &job.frame,
+                ),
+            );
+            let stop = cancelled(&cancel);
+            futures::pin_mut!(request, stop);
+            match futures::future::select(stop, request).await {
+                futures::future::Either::Left(_) => {
+                    Err(Error::Protocol("session cancelled".into()))
+                }
+                futures::future::Either::Right((reply, _)) => {
+                    reply.unwrap_or(Err(Error::Timeout))
+                }
+            }
+        };
         let failed = result.is_err();
         let _ = job.reply.send(result);
         // An untagged delayed reply cannot safely be associated with the next
@@ -478,5 +508,17 @@ mod tests {
                 .unwrap(),
             42
         );
+    }
+
+    #[test]
+    fn cancellation_future_finishes_when_flag_is_set() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cancel = AtomicBool::new(true);
+        assert!(rt
+            .block_on(bounded_for(Duration::from_secs(1), cancelled(&cancel)))
+            .is_ok());
     }
 }
