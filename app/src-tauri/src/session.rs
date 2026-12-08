@@ -20,7 +20,7 @@ pub(crate) struct Session {
 }
 
 #[derive(Default)]
-pub(crate) struct AppState(pub(crate) Mutex<Option<Session>>, Mutex<Lifecycle>);
+pub(crate) struct AppState(pub(crate) Mutex<Option<Session>>, std::sync::Arc<Mutex<Lifecycle>>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Phase {
@@ -33,7 +33,7 @@ enum Phase {
 
 /// Tokens are never reused, including after a failed open or a disconnect.
 #[derive(Default)]
-struct Lifecycle {
+pub(crate) struct Lifecycle {
     generation: u64,
     phase: Phase,
     physical_busy: bool,
@@ -77,11 +77,11 @@ impl AppState {
         };
         Self(
             Mutex::new(session),
-            Mutex::new(Lifecycle {
+            std::sync::Arc::new(Mutex::new(Lifecycle {
                 generation: 0,
                 phase,
                 physical_busy: false,
-            }),
+            })),
         )
     }
 }
@@ -122,19 +122,49 @@ pub(crate) async fn with_session<R: Runtime, T: Send + 'static>(
     app: AppHandle<R>,
     f: impl FnOnce(Option<&mut Session>) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    blocking(move || with_state(&app.state::<AppState>(), f)).await
+    let generation = session_generation(&app.state::<AppState>())?;
+    blocking(move || with_generation(&app.state::<AppState>(), generation, f)).await
+}
+
+/// A ticket identifies the connected session, never a future connection.
+/// None represents a command submitted while no session was admitted.
+pub(crate) type SessionGeneration = Option<u64>;
+
+pub(crate) fn generation_from(lifecycle: &Mutex<Lifecycle>) -> Result<SessionGeneration, String> {
+    let lifecycle = lifecycle.lock().map_err(err)?;
+    Ok((lifecycle.phase == Phase::Connected && !lifecycle.physical_busy)
+        .then_some(lifecycle.generation))
+}
+
+pub(crate) fn session_generation(state: &AppState) -> Result<SessionGeneration, String> {
+    generation_from(&state.1)
+}
+
+pub(crate) fn generation_source(state: &AppState) -> std::sync::Arc<Mutex<Lifecycle>> {
+    state.1.clone()
 }
 
 pub(crate) fn with_state<T>(
     state: &AppState,
     f: impl FnOnce(Option<&mut Session>) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut guard = state.0.lock().map_err(|_| "the device session is unavailable".to_string())?;
-    let admitted = {
-        let lifecycle = state.1.lock().map_err(err)?;
-        lifecycle.phase == Phase::Connected && !lifecycle.physical_busy
-    };
-    if admitted {
+    with_generation(state, session_generation(state)?, f)
+}
+
+pub(crate) fn with_generation<T>(
+    state: &AppState,
+    generation: SessionGeneration,
+    f: impl FnOnce(Option<&mut Session>) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut guard = state
+        .0
+        .lock()
+        .map_err(|_| "the device session is unavailable".to_string())?;
+    let current = session_generation(state)?;
+    if generation.is_some() && generation != current {
+        return Err("obsolete session command".into());
+    }
+    if generation.is_some() {
         f(guard.as_mut())
     } else {
         f(None)
@@ -792,4 +822,29 @@ mod lifecycle_tests {
         close_session(old);
         drop(transition);
     }
+
+    #[test]
+    fn obsolete_ticket_cannot_execute_on_replacement() {
+        let state = AppState::default();
+        let poll = TunerPoll::default();
+        connect_in(&state, &poll, "sim", None).unwrap();
+        let ticket = session_generation(&state).unwrap();
+        disconnect_in(&state).unwrap();
+        connect_in(&state, &poll, "sim", None).unwrap();
+        let result: Result<(), String> = with_generation(&state, ticket, |_| {
+            panic!("obsolete command must not execute");
+        });
+        assert_eq!(result.unwrap_err(), "obsolete session command");
+        assert!(with_state(&state, |session| Ok(session.is_some())).unwrap());
+    }
+
+    #[test]
+    fn disconnected_ticket_never_acquires_future_session() {
+        let state = AppState::default();
+        let ticket = session_generation(&state).unwrap();
+        assert_eq!(ticket, None);
+        connect_in(&state, &TunerPoll::default(), "sim", None).unwrap();
+        assert!(with_generation(&state, ticket, |session| Ok(session.is_none())).unwrap());
+    }
+
 }

@@ -92,13 +92,20 @@ pub(crate) fn tuner_poll_loop(
     gen: u64,
     mut emit: impl FnMut(TunerEvent),
 ) {
+    let generation = match session_generation(state) {
+        Ok(generation) => generation,
+        Err(e) => {
+            emit(TunerEvent::Error(e));
+            return;
+        }
+    };
     let mut next = Instant::now();
     let mut last: Option<TunerSample> = None;
     loop {
         if poll.0.load(Ordering::SeqCst) != gen {
             return;
         }
-        let sample = with_state(state, |session| {
+        let sample = with_generation(state, generation, |session| {
             // A poll stopped while waiting for device I/O must not read a new session.
             if poll.0.load(Ordering::SeqCst) != gen {
                 return Ok(None);
@@ -106,6 +113,9 @@ pub(crate) fn tuner_poll_loop(
             tuner_sample_in(session).map(Some)
         });
         if poll.0.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        if session_generation(state).ok() != Some(generation) {
             return;
         }
         let sample = match sample {
