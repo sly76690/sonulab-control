@@ -17,6 +17,7 @@ pub mod net;
 pub mod node;
 pub mod policy;
 pub mod progress;
+pub mod recovery;
 #[cfg(feature = "serial")]
 pub mod serial;
 pub mod sim;
