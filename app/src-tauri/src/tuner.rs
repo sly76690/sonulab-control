@@ -153,6 +153,7 @@ pub async fn stop_tuner(poll: State<'_, TunerPoll>) -> Result<(), String> {
 
 /// Never leave the pedal in tuner mode: write OFF if the tree says it is on. Best effort (the
 /// connection may already be gone), and the only write this does is the tuner power.
+#[cfg(test)]
 pub(crate) fn tuner_off_in(session: Option<&mut Session>) {
     if let Some(s) = session.filter(|s| !s.broken) {
         let on = s
