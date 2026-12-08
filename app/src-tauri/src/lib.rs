@@ -35,6 +35,72 @@ use stomp_core::{
 };
 use tauri::{AppHandle, Emitter, Manager, Runtime, State, WindowEvent};
 
+#[cfg(desktop)]
+#[derive(Default)]
+struct ExitGate {
+    started: AtomicBool,
+    released: AtomicBool,
+}
+
+#[cfg(desktop)]
+const EXIT_GRACE: Duration = Duration::from_secs(20);
+
+#[cfg(desktop)]
+fn begin_exit<R: Runtime>(app: &AppHandle<R>) {
+    let gate = app.state::<ExitGate>();
+    if gate.started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    app.state::<TunerPoll>().0.fetch_add(1, Ordering::SeqCst);
+    if let Err(e) = shutdown_in(&app.state::<AppState>()) {
+        stomp_core::diag::log("conn", format!("shutdown scheduling failed: {e}"));
+    }
+
+    // Stop MIDI independently: native MIDI cleanup must not prevent the exit deadline.
+    let midi = app.clone();
+    let _ = std::thread::Builder::new()
+        .name("stomp-midi-shutdown".into())
+        .spawn(move || {
+            let _ = bridge::stop_in(&midi.state::<bridge::BridgeState>());
+        });
+
+    let handle = app.clone();
+    if let Err(e) = std::thread::Builder::new()
+        .name("stomp-exit-watchdog".into())
+        .spawn(move || {
+            let deadline = Instant::now() + EXIT_GRACE;
+            while !shutdown_complete(&handle.state::<AppState>()) {
+                if Instant::now() >= deadline {
+                    stomp_core::diag::log(
+                        "conn",
+                        "exit deadline reached; transport release unconfirmed",
+                    );
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            handle
+                .state::<ExitGate>()
+                .released
+                .store(true, Ordering::SeqCst);
+            handle.exit(0);
+        })
+    {
+        stomp_core::diag::log("conn", format!("exit watchdog unavailable: {e}"));
+        gate.released.store(true, Ordering::SeqCst);
+        app.exit(0);
+    }
+}
+
+#[tauri::command]
+async fn request_app_exit<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    #[cfg(desktop)]
+    begin_exit(&app);
+    #[cfg(not(desktop))]
+    app.exit(0);
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     init_from_env(std::env::var("STOMPSTATION_DIAG").ok().as_deref());
@@ -43,7 +109,9 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_dialog::init());
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
-    builder
+    #[cfg(desktop)]
+    let builder = builder.manage(ExitGate::default());
+    let app = builder
         .manage(AppState::default())
         .manage(TunerPoll::default())
         .manage(bridge::BridgeState::default())
@@ -59,16 +127,25 @@ pub fn run() {
             }
         })
         .on_window_event(|window, event| {
-            // Closing or quitting: stop polling and make sure the tuner is off.
+            // The frontend owns the unsaved-edit decision on desktop. It invokes
+            // request_app_exit only after approval. Destruction is a fallback if
+            // no frontend handler was installed.
+            #[cfg(desktop)]
+            if matches!(event, WindowEvent::Destroyed) {
+                let app = window.app_handle();
+                begin_exit(app);
+            }
+            // Mobile teardown is best effort; the OS controls process lifetime.
+            #[cfg(not(desktop))]
             if matches!(
                 event,
                 WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
             ) {
                 let app = window.app_handle();
                 app.state::<TunerPoll>().0.fetch_add(1, Ordering::SeqCst);
-                if let Ok(mut g) = app.state::<AppState>().0.lock() {
-                    tuner_off_in(g.as_mut());
-                };
+                if let Err(e) = shutdown_in(&app.state::<AppState>()) {
+                    stomp_core::diag::log("conn", format!("shutdown scheduling failed: {e}"));
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -119,10 +196,23 @@ pub fn run() {
             updater::update_check,
             updater::update_install,
             send_midi,
-            disconnect
+            disconnect,
+            request_app_exit
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running StompStation Control");
+        .build(tauri::generate_context!())
+        .expect("error while building StompStation Control");
+    app.run(|app, event| {
+        #[cfg(desktop)]
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+            // Preserve explicit nonzero exit codes and updater restarts.
+            if code.is_none() && !app.state::<ExitGate>().released.load(Ordering::SeqCst) {
+                api.prevent_exit();
+                begin_exit(app);
+            }
+        }
+        #[cfg(not(desktop))]
+        let _ = (app, event);
+    });
 }
 
 #[cfg(test)]

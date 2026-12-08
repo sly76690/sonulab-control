@@ -17,6 +17,7 @@
             .find(|n| n.to_lowercase().contains("iac"))
             .expect("no IAC port");
         let (shared, st) = (Arc::new(Shared::default()), state(true));
+        shared.bind_session(&st).unwrap();
         shared.set_rules(vec![rule(40, "root\\app\\delay\\fdbk", 0.0, 100.0)]);
         let _conn = connect(&port, shared.clone()).unwrap();
         let out = midir::MidiOutput::new("bridge-test").unwrap();
@@ -48,6 +49,7 @@
             .find(|n| n.to_lowercase().contains("iac"))
             .expect("no IAC port");
         let (shared, st) = (Arc::new(Shared::default()), state(true));
+        shared.bind_session(&st).unwrap();
         let targets = [
             "root\\app\\delay\\fdbk",
             "root\\app\\delay\\mix",
@@ -143,6 +145,7 @@
             .find(|n| n.to_lowercase().contains("iac"))
             .expect("no IAC port");
         let shared = Arc::new(Shared::default());
+        shared.bind_session(&st).unwrap();
         shared.set_rules(vec![rule(40, mix, 0.0, 100.0)]);
         let _conn = connect(&port, shared.clone()).unwrap();
         let out = midir::MidiOutput::new("bridge-test").unwrap();
@@ -212,6 +215,7 @@
             broken: false,
         }));
         let shared = Shared::default();
+        shared.bind_session(&st).unwrap();
         shared.set_rules(
             targets
                 .iter()

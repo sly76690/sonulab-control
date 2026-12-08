@@ -101,7 +101,7 @@ impl Transport for TcpTransport {
         let mut buf = [0u8; 4096];
         while last_data.elapsed() < self.idle_timeout && started.elapsed() < TOTAL_TIMEOUT {
             match self.stream.read(&mut buf) {
-                Ok(0) => return Err(Error::Protocol("the pedal closed the connection".into())),
+                Ok(0) => return Err(Error::disconnected("the pedal closed the connection")),
                 Ok(n) => {
                     last_data = Instant::now();
                     if let Some(frame) = self.reader.push(&buf[..n])?.into_iter().next() {

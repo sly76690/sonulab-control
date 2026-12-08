@@ -592,10 +592,15 @@ fn refresh_needs_a_session_and_marks_a_dead_link() {
 }
 
 #[test]
-fn only_timeouts_and_io_errors_mark_the_link_broken() {
+fn uncertain_replies_and_link_failures_mark_the_link_broken() {
     let mut s = session();
-    assert!(note_link(&mut s, stomp_core::Error::Protocol("x".into())).contains("x"));
+    assert!(note_link(&mut s, stomp_core::Error::Rejected("locked".into())).contains("locked"));
     assert!(!s.broken);
+    note_link(&mut s, stomp_core::Error::NotFound("path".into()));
+    assert!(!s.broken);
+    assert!(note_link(&mut s, stomp_core::Error::Protocol("x".into())).contains("x"));
+    assert!(s.broken);
+    let mut s = session();
     note_link(&mut s, stomp_core::Error::Timeout);
     assert!(s.broken);
     let mut s = session();
@@ -756,8 +761,7 @@ fn sly_r01_disconnect_waits_for_inflight_session_request() {
     }
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
-    let state = Arc::new(AppState::default());
-    *state.0.lock().unwrap() = Some(Session {
+    let state = Arc::new(AppState::from_session(Some(Session {
         client: Client::new(Box::new(GatedTransport {
             entered: entered_tx,
             release: release_rx,
@@ -766,7 +770,7 @@ fn sly_r01_disconnect_waits_for_inflight_session_request() {
         source: "sim".into(),
         editing: false,
         broken: false,
-    });
+    })));
     let reader_state = state.clone();
     let reader = std::thread::spawn(move || with_state(&reader_state, refresh_in));
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();

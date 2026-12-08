@@ -13,7 +13,10 @@
 //! are told apart by their MIDI channel (a merged or chained port works the same way). Two controllers on the same
 //! channel and CC cannot be separated, and a message does not say which port it came from.
 
-use crate::{write_many_in, AppState, ValueChange};
+use crate::{
+    generation_from, generation_source, session_generation, with_generation, with_state,
+    write_many_in, AppState, Lifecycle, SessionGeneration, ValueChange,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -66,7 +69,7 @@ pub enum Out {
 }
 
 /// A queued value: the rule that produced it and the CC value.
-type Queued = (Arc<BridgeRule>, u8);
+type Queued = (Arc<BridgeRule>, u8, SessionGeneration);
 
 /// A rule with its target shared, so queuing a CC costs two reference counts and no allocation.
 struct Rule {
@@ -76,6 +79,7 @@ struct Rule {
 
 #[derive(Default)]
 pub struct Shared {
+    session_source: Mutex<Option<Arc<Mutex<Lifecycle>>>>,
     rules: Mutex<Vec<Rule>>,
     /// The latest value per target waiting to be written, with the rule that produced it.
     pending: Mutex<HashMap<Arc<str>, Queued>>,
@@ -87,6 +91,12 @@ pub struct Shared {
 }
 
 impl Shared {
+    fn bind_session(&self, state: &AppState) -> Result<(), String> {
+        *self.session_source.lock().map_err(|e| e.to_string())? = Some(generation_source(state));
+        self.clear();
+        Ok(())
+    }
+
     pub fn set_rules(&self, rules: Vec<BridgeRule>) {
         if let Ok(mut r) = self.rules.lock() {
             *r = rules
@@ -130,11 +140,16 @@ impl Shared {
         if let Ok(mut s) = self.seen.lock() {
             *s = Some(MidiSeen { channel, cc, value });
         }
+        let generation = self.session_source.lock().ok().and_then(|source| {
+            source
+                .as_ref()
+                .and_then(|s| generation_from(s).ok().flatten())
+        });
         let (Ok(rules), Ok(mut pending)) = (self.rules.lock(), self.pending.lock()) else {
             return;
         };
         for r in rules.iter().filter(|r| r.rule.matches(channel, cc)) {
-            pending.insert(r.target.clone(), (r.rule.clone(), value));
+            pending.insert(r.target.clone(), (r.rule.clone(), value, generation));
         }
         drop((rules, pending));
         self.wake_up(); // also for a CC no rule uses: the monitor and Learn show it
@@ -156,45 +171,62 @@ impl Shared {
             Ok(mut p) if !p.is_empty() => p.drain().collect(),
             _ => return,
         };
-        let Ok(mut guard) = state.0.lock() else {
-            return;
-        };
-        let mut problem = None;
-        // Work out every value first, then send them all together: one message (and one wait for the pedal's
-        // answer) for a whole sweep instead of one per parameter.
-        let mut batch: Vec<(String, Value)> = Vec::new();
-        for (target, (rule, v)) in pending {
-            let value = match guard.as_ref() {
-                None => Err("not connected".to_string()),
-                // A link that already failed is not tried again: every attempt would block until the
-                // transport times out, with the session locked for everything else.
-                Some(s) if s.broken => Err("the pedal is not responding".to_string()),
-                Some(s) => rule_value(&s.tree, &rule, v).map_err(|e| e.to_string()),
-            };
-            match value {
-                // The pedal already has this value: nothing to send.
-                Ok(value)
-                    if guard
-                        .as_ref()
-                        .is_some_and(|s| same_value(&s.tree, &target, &value)) => {}
-                Ok(value) => batch.push((target.to_string(), value)),
-                Err(e) => problem = Some(e),
+        let generation = match session_generation(state) {
+            Ok(generation) => generation,
+            Err(e) => {
+                emit(Out::Error(e));
+                return;
             }
-        }
-        let mut done = Vec::new();
-        if !batch.is_empty() {
-            for r in write_many_in(guard.as_mut(), &batch) {
-                match r {
-                    Ok(c) => done.push(c),
+        };
+        let result = with_generation(state, generation, |session| {
+            let mut problem = None;
+            // Work out every value first, then send them all together: one message (and one wait for the pedal's
+            // answer) for a whole sweep instead of one per parameter.
+            let mut batch: Vec<(String, Value)> = Vec::new();
+            for (target, (rule, v, queued_generation)) in pending {
+                if queued_generation != generation {
+                    problem = Some("obsolete session command".to_string());
+                    continue;
+                }
+                let value = match session.as_ref() {
+                    None => Err("not connected".to_string()),
+                    // A link that already failed is not tried again: every attempt would block until the
+                    // transport times out, with the session locked for everything else.
+                    Some(s) if s.broken => Err("the pedal is not responding".to_string()),
+                    Some(s) => rule_value(&s.tree, &rule, v).map_err(|e| e.to_string()),
+                };
+                match value {
+                    // The pedal already has this value: nothing to send.
+                    Ok(value)
+                        if session
+                            .as_ref()
+                            .is_some_and(|s| same_value(&s.tree, &target, &value)) => {}
+                    Ok(value) => batch.push((target.to_string(), value)),
                     Err(e) => problem = Some(e),
                 }
             }
-        }
-        if !done.is_empty() {
-            emit(Out::Changes(done));
-        }
-        if let Some(e) = problem {
-            emit(Out::Error(e));
+            let mut done = Vec::new();
+            if !batch.is_empty() {
+                for r in write_many_in(session, &batch) {
+                    match r {
+                        Ok(c) => done.push(c),
+                        Err(e) => problem = Some(e),
+                    }
+                }
+            }
+            Ok((done, problem))
+        });
+        // Do not invoke application callbacks while holding the device I/O lock.
+        match result {
+            Ok((done, problem)) => {
+                if !done.is_empty() {
+                    emit(Out::Changes(done));
+                }
+                if let Some(e) = problem {
+                    emit(Out::Error(e));
+                }
+            }
+            Err(e) => emit(Out::Error(e)),
         }
     }
 }
@@ -210,13 +242,14 @@ fn same_value(tree: &stomp_core::Tree, path: &str, value: &Value) -> bool {
 
 /// Check each rule against the connected pedal's tree (when there is one) so the screen can say what is wrong.
 pub fn check_rules(state: &AppState, rules: &[BridgeRule]) -> Result<(), String> {
-    let guard = state.0.lock().map_err(|e| e.to_string())?;
-    let Some(s) = guard.as_ref() else {
-        return Ok(());
-    };
-    rules
-        .iter()
-        .try_for_each(|r| validate_rule(&s.tree, r).map_err(|e| e.to_string()))
+    with_state(state, |session| {
+        let Some(s) = session else {
+            return Ok(());
+        };
+        rules
+            .iter()
+            .try_for_each(|r| validate_rule(&s.tree, r).map_err(|e| e.to_string()))
+    })
 }
 
 pub struct BridgeState {
@@ -333,6 +366,9 @@ fn spawn_worker<R: Runtime>(
                 break;
             }
             std::thread::sleep(FLUSH_EVERY); // let a sweep gather: only its latest value is written
+            if generation.load(Ordering::SeqCst) != mine {
+                break;
+            }
             shared.flush(&app.state::<AppState>(), &mut |o| {
                 forward(o, &mut last_error, &mut |name, v| {
                     let _ = app.emit(name, v);
@@ -363,6 +399,7 @@ fn start_in(
     b.generation.fetch_add(1, Ordering::SeqCst);
     b.shared.wake_up(); // the old worker leaves now rather than at its next check
     b.conn.lock().map_err(|e| e.to_string())?.clear();
+    b.shared.bind_session(state)?;
     b.shared.set_rules(rules);
     let names = list()?;
     let mut conns = Vec::new();
@@ -520,6 +557,7 @@ mod tests {
     #[test]
     fn a_cc_writes_its_parameter_and_only_the_latest_value_per_parameter_is_sent() {
         let (shared, st) = (Shared::default(), state(true));
+        shared.bind_session(&st).unwrap();
         shared.set_rules(vec![
             rule(40, "root\\app\\delay\\fdbk", 0.0, 100.0),
             rule(41, "root\\app\\gate\\on_off", 0.0, 100.0),
@@ -564,6 +602,7 @@ mod tests {
     #[test]
     fn nothing_is_written_while_editing_is_locked_and_the_reason_is_reported() {
         let (shared, st) = (Shared::default(), state(false));
+        shared.bind_session(&st).unwrap();
         shared.set_rules(vec![rule(40, "root\\app\\delay\\fdbk", 0.0, 100.0)]);
         let before = value(&st, "root\\app\\delay\\fdbk");
         shared.on_message(&[0xB0, 40, 127]);
@@ -577,6 +616,7 @@ mod tests {
     #[test]
     fn switching_preset_drops_waiting_values_and_changed_rules_start_clean() {
         let (shared, st) = (Shared::default(), state(true));
+        shared.bind_session(&st).unwrap();
         shared.set_rules(vec![rule(40, "root\\app\\delay\\fdbk", 0.0, 100.0)]);
         let before = value(&st, "root\\app\\delay\\fdbk");
         shared.on_message(&[0xB0, 40, 127]);
@@ -609,6 +649,7 @@ mod tests {
         }
         // a rule that became invalid after it was set is refused at write time
         let shared = Shared::default();
+        shared.bind_session(&st).unwrap();
         shared.set_rules(vec![rule(40, "root\\sys\\key", 0.0, 100.0)]);
         shared.on_message(&[0xB0, 40, 127]);
         assert!(run(&shared, &st).iter().any(|o| matches!(o, Out::Error(_))));
@@ -657,6 +698,7 @@ mod tests {
     fn a_sweep_over_several_parameters_is_one_message_to_the_simulator() {
         let (st, frames) = counted_state("sim");
         let shared = Shared::default();
+        shared.bind_session(&st).unwrap();
         sweep(&shared);
         let out = run(&shared, &st);
         let Some(Out::Changes(c)) = out.iter().find(|o| matches!(o, Out::Changes(_))) else {
@@ -673,6 +715,7 @@ mod tests {
     fn on_a_pedal_the_same_sweep_is_also_one_message_and_a_one_item_flush_is_a_plain_write() {
         let (st, frames) = counted_state("usb");
         let shared = Shared::default();
+        shared.bind_session(&st).unwrap();
         sweep(&shared);
         let out = run(&shared, &st);
         let changes: usize = out
@@ -721,6 +764,7 @@ mod tests {
     fn one_refused_parameter_in_a_batch_does_not_stop_the_others() {
         let (st, _) = counted_state("sim");
         let shared = Shared::default();
+        shared.bind_session(&st).unwrap();
         shared.set_rules(vec![
             rule(40, "root\\app\\delay\\fdbk", 0.0, 100.0),
             rule(41, "root\\sys\\key", 0.0, 100.0), // became invalid after it was set
@@ -776,6 +820,7 @@ mod tests {
             });
         }
         let b = app.state::<BridgeState>();
+        b.shared.bind_session(&app.state::<AppState>()).unwrap();
         b.shared.set_rules(rules);
         let mine = b.generation.fetch_add(1, Ordering::SeqCst) + 1;
         spawn_worker(
@@ -1054,6 +1099,7 @@ mod tests {
     #[test]
     fn a_dead_link_is_not_written_to_and_an_unchanged_value_is_not_sent() {
         let (shared, st) = (Shared::default(), state(true));
+        shared.bind_session(&st).unwrap();
         shared.set_rules(vec![rule(40, "root\\app\\delay\\fdbk", 0.0, 100.0)]);
         shared.on_message(&[0xB0, 40, 127]);
         assert_eq!(
@@ -1101,4 +1147,58 @@ mod tests {
     }
 
     include!("bridge_hw_tests.rs");
+
+    #[test]
+    fn flush_callbacks_run_without_holding_session_lock() {
+        let (shared, st) = (Shared::default(), state(true));
+        shared.bind_session(&st).unwrap();
+        shared.set_rules(vec![rule(40, "root\\app\\delay\\fdbk", 0.0, 100.0)]);
+        shared.on_message(&[0xB0, 40, 127]);
+        let mut changed = false;
+        shared.flush(&st, &mut |out| {
+            if matches!(out, Out::Changes(_)) {
+                assert!(st.0.try_lock().is_ok());
+                changed = true;
+            }
+        });
+        assert!(changed);
+    }
+
+    #[test]
+    fn queued_cc_from_old_session_never_reaches_replacement() {
+        let (shared, st) = (Shared::default(), state(true));
+        shared.bind_session(&st).unwrap();
+        let path = "root\\app\\delay\\fdbk";
+        shared.set_rules(vec![rule(40, path, 0.0, 100.0)]);
+        shared.on_message(&[0xB0, 40, 127]);
+        crate::disconnect_in(&st).unwrap();
+        crate::connect_in(&st, &crate::TunerPoll::default(), "sim", None).unwrap();
+        let before = value(&st, path);
+        let out = run(&shared, &st);
+        assert!(out
+            .iter()
+            .any(|o| matches!(o, Out::Error(e) if e == "obsolete session command")));
+        assert!(!out.iter().any(|o| matches!(o, Out::Changes(_))));
+        assert_eq!(value(&st, path), before);
+        shared.on_message(&[0xB0, 40, 127]);
+        assert!(run(&shared, &st)
+            .iter()
+            .any(|o| matches!(o, Out::Changes(_))));
+    }
+
+    #[test]
+    fn cc_received_disconnected_is_not_replayed_on_connect() {
+        let st = AppState::default();
+        let shared = Shared::default();
+        shared.bind_session(&st).unwrap();
+        let path = "root\\app\\delay\\fdbk";
+        shared.set_rules(vec![rule(40, path, 0.0, 100.0)]);
+        shared.on_message(&[0xB0, 40, 127]);
+        crate::connect_in(&st, &crate::TunerPoll::default(), "sim", None).unwrap();
+        let before = value(&st, path);
+        assert!(!run(&shared, &st)
+            .iter()
+            .any(|o| matches!(o, Out::Changes(_))));
+        assert_eq!(value(&st, path), before);
+    }
 }

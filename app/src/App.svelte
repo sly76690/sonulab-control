@@ -33,10 +33,21 @@
       void import("@tauri-apps/api/window").then(async ({ getCurrentWindow }) => {
         if (gone || !inTauri()) return; // unmounted (or the runtime went away) while the module loaded
         const win = getCurrentWindow();
+        let approving = false;
         const off = await win.onCloseRequested(async (e) => {
-          if (!store.dirty) return;
           e.preventDefault();
-          if (await store.confirmDiscard("quit")) await win.destroy();
+          if (approving) return;
+          approving = true;
+          try {
+            if (!store.dirty || await store.confirmDiscard("quit")) {
+              const { invoke } = await import("@tauri-apps/api/core");
+              await invoke("request_app_exit");
+            }
+          } catch (error) {
+            store.writeError = error instanceof Error ? error.message : String(error);
+          } finally {
+            approving = false;
+          }
         });
         if (gone) off(); else unlisten = off;
       }).catch(() => {});

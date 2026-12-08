@@ -1,0 +1,5 @@
+# R02-F-03 — Transport error classification
+
+Introduce a common FailureClass in stomp-core without adding enum variants to Error. I/O (including explicit disconnect and cancellation), timeout, invalid JSON, protocol uncertainty and missing device invalidate a session. Rejected and NotFound do not by themselves invalidate it. TCP EOF and BLE worker/channel loss now report I/O rather than generic protocol errors. BLE receive timeout is distinct from channel closure. Main refresh, live refresh, tuner and existing note_link callers use the same classification. No automatic retry or write replay is added.
+
+Protocol errors remain conservatively classified as uncertain, including certain explicit device error replies. A missing path is not by itself proof of a dead transport. UI IPC still returns strings; structured error DTO and recovery policy are future work. This change does not guarantee every command path retires a broken session; audit of those paths and hardware validation remain required. Two core tests added; CI not run locally.

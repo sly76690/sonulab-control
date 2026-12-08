@@ -20,7 +20,10 @@ pub(crate) struct Session {
 }
 
 #[derive(Default)]
-pub(crate) struct AppState(pub(crate) Mutex<Option<Session>>, Mutex<Lifecycle>);
+pub(crate) struct AppState(
+    pub(crate) std::sync::Arc<Mutex<Option<Session>>>,
+    std::sync::Arc<Mutex<Lifecycle>>,
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Phase {
@@ -28,13 +31,17 @@ enum Phase {
     Disconnected,
     Connecting,
     Connected,
+    Disconnecting,
 }
 
 /// Tokens are never reused, including after a failed open or a disconnect.
 #[derive(Default)]
-struct Lifecycle {
+pub(crate) struct Lifecycle {
     generation: u64,
     phase: Phase,
+    physical_busy: bool,
+    cancellation: std::sync::Arc<AtomicBool>,
+    shutting_down: bool,
 }
 
 impl Lifecycle {
@@ -74,11 +81,14 @@ impl AppState {
             Phase::Disconnected
         };
         Self(
-            Mutex::new(session),
-            Mutex::new(Lifecycle {
+            std::sync::Arc::new(Mutex::new(session)),
+            std::sync::Arc::new(Mutex::new(Lifecycle {
                 generation: 0,
                 phase,
-            }),
+                physical_busy: false,
+                cancellation: std::sync::Arc::new(AtomicBool::new(false)),
+                shutting_down: false,
+            })),
         )
     }
 }
@@ -119,20 +129,87 @@ pub(crate) async fn with_session<R: Runtime, T: Send + 'static>(
     app: AppHandle<R>,
     f: impl FnOnce(Option<&mut Session>) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    blocking(move || with_state(&app.state::<AppState>(), f)).await
+    let generation = session_generation(&app.state::<AppState>())?;
+    blocking(move || with_generation(&app.state::<AppState>(), generation, f)).await
+}
+
+/// A ticket identifies the connected session, never a future connection.
+/// None represents a command submitted while no session was admitted.
+pub(crate) type SessionGeneration = Option<u64>;
+
+pub(crate) fn generation_from(lifecycle: &Mutex<Lifecycle>) -> Result<SessionGeneration, String> {
+    let lifecycle = lifecycle.lock().map_err(err)?;
+    Ok(
+        (lifecycle.phase == Phase::Connected && !lifecycle.physical_busy)
+            .then_some(lifecycle.generation),
+    )
+}
+
+pub(crate) fn session_generation(state: &AppState) -> Result<SessionGeneration, String> {
+    generation_from(&state.1)
+}
+
+pub(crate) fn generation_source(state: &AppState) -> std::sync::Arc<Mutex<Lifecycle>> {
+    state.1.clone()
 }
 
 pub(crate) fn with_state<T>(
     state: &AppState,
     f: impl FnOnce(Option<&mut Session>) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut guard = state.0.lock().map_err(err)?;
-    f(guard.as_mut())
+    with_generation(state, session_generation(state)?, f)
+}
+
+pub(crate) fn with_generation<T>(
+    state: &AppState,
+    generation: SessionGeneration,
+    f: impl FnOnce(Option<&mut Session>) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut guard = state
+        .0
+        .lock()
+        .map_err(|_| "the device session is unavailable".to_string())?;
+    let current = session_generation(state)?;
+    if generation.is_some() && generation != current {
+        return Err("obsolete session command".into());
+    }
+    if generation.is_some() {
+        f(guard.as_mut())
+    } else {
+        f(None)
+    }
+}
+
+/// Reject additional frames once the session has been cancelled. A request
+/// already inside a synchronous driver may still finish.
+struct CancellableTransport {
+    inner: Boxed,
+    cancel: std::sync::Arc<AtomicBool>,
+}
+
+impl Transport for CancellableTransport {
+    fn request(&mut self, lines: &[String]) -> stomp_core::Result<String> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(stomp_core::Error::cancelled());
+        }
+        self.inner.request(lines)
+    }
+
+    fn cleanup_tuner_off(&mut self) -> stomp_core::Result<String> {
+        self.inner.cleanup_tuner_off()
+    }
 }
 
 /// Switch the pedal's tuner off (if on) and drop the session, releasing the connection.
 pub(crate) fn close_session(mut old: Option<Session>) {
-    tuner_off_in(old.as_mut());
+    if let Some(session) = old.as_mut().filter(|s| !s.broken) {
+        let on = session.tree.get(TUNER_ON).and_then(|n| n.value.as_str()) == Some("ON");
+        if on {
+            if let Err(e) = session.client.cleanup_tuner_off() {
+                stomp_core::diag::log("conn", format!("tuner cleanup failed: {e}"));
+            }
+        }
+    }
 }
 
 /// How long to look for the pedal on the network before suggesting a manual address.
@@ -194,44 +271,74 @@ pub(crate) fn connect_in(
     source: &str,
     address: Option<&str>,
 ) -> Result<Snapshot, String> {
-    connect_with(state, poll, || open_session(source, address))
+    connect_with(state, poll, |cancel| {
+        open_session_with_cancel(source, address, cancel)
+    })
 }
 
 /// Injection seam for deterministic lifecycle tests; production uses the real opener.
 fn connect_with(
     state: &AppState,
     poll: &TunerPoll,
-    open: impl FnOnce() -> Result<(Session, Snapshot), String>,
+    open: impl FnOnce(std::sync::Arc<AtomicBool>) -> Result<(Session, Snapshot), String>,
 ) -> Result<Snapshot, String> {
+    // Reserve ownership before waiting for device I/O; no lifecycle lock is
+    // held while an old request drains.
+    let (generation, mut transition) = reserve_connect(state)?;
     poll.0.fetch_add(1, Ordering::SeqCst);
-    // Always acquire lifecycle before session. Never hold lifecycle across open or cleanup.
-    let (generation, old) = {
-        let mut lifecycle = state.1.lock().map_err(err)?;
-        let mut session = state.0.lock().map_err(err)?;
-        let generation = lifecycle.advance(Phase::Connecting)?;
-        (generation, session.take())
-    };
+    let old = state.0.lock().map_err(err)?.take();
     close_session(old);
-    let result = open().inspect_err(|e| {
+    // A disconnect during replacement teardown must prevent a new open.
+    {
+        let lifecycle = state.1.lock().map_err(err)?;
+        if lifecycle.generation != generation {
+            return Err("obsolete session result".into());
+        }
+    }
+    let cancel = state.1.lock().map_err(err)?.cancellation.clone();
+    let result = open(cancel).inspect_err(|e| {
         stomp_core::diag::log("conn", format!("connect failed: {e}"));
     });
-    let mut lifecycle = state.1.lock().map_err(err)?;
+    // The slot is empty while the transition is reserved. Acquire it first so
+    // lifecycle remains accessible even if a command temporarily holds it.
     let mut slot = state.0.lock().map_err(err)?;
+    let mut lifecycle = state.1.lock().map_err(err)?;
     // Validate before publishing either success or failure. Stale sessions are simply
     // dropped: no cleanup writes may be sent by an obsolete connection attempt.
     lifecycle.complete(generation, result.is_ok())?;
-    let (session, snapshot) = result?;
-    *slot = Some(session);
-    Ok(snapshot)
+    match result {
+        Ok((session, snapshot)) => {
+            *slot = Some(session);
+            // Publish and release ownership atomically, before another disconnect.
+            lifecycle.physical_busy = false;
+            transition.0 = None;
+            drop(slot);
+            drop(lifecycle);
+            Ok(snapshot)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Open the transport for `source`, read the device info and tree, and build the session plus the
 /// snapshot the UI gets.
+#[cfg(test)]
 pub(crate) fn open_session(
     source: &str,
     address: Option<&str>,
 ) -> Result<(Session, Snapshot), String> {
+    open_session_with_cancel(source, address, std::sync::Arc::new(AtomicBool::new(false)))
+}
+
+fn open_session_with_cancel(
+    source: &str,
+    address: Option<&str>,
+    cancel: std::sync::Arc<AtomicBool>,
+) -> Result<(Session, Snapshot), String> {
     use stomp_core::diag;
+    if cancel.load(Ordering::SeqCst) {
+        return Err("session cancelled".into());
+    }
     diag::log(
         "conn",
         format!(
@@ -255,7 +362,7 @@ pub(crate) fn open_session(
         "usb" => return Err("USB serial is not available on this platform".into()),
         // coverage: needs a real Bluetooth adapter and pedal
         #[cfg(not(target_os = "android"))]
-        "ble" => Box::new(BleTransport::connect_first().map_err(err)?),
+        "ble" => Box::new(BleTransport::connect_cancellable(cancel.clone()).map_err(err)?),
         #[cfg(target_os = "android")]
         "ble" => return Err("Bluetooth is not available on this platform".into()),
         "wifi" => Box::new(TcpTransport::connect(&wifi_address(address)?).map_err(err)?),
@@ -272,7 +379,11 @@ pub(crate) fn open_session(
         "wifi" => "wifi",
         _ => "sim",
     };
-    let mut client = Client::new(Box::new(diag::Logged::new(transport, label)) as Boxed);
+    let guarded = CancellableTransport {
+        inner: transport,
+        cancel,
+    };
+    let mut client = Client::new(Box::new(diag::Logged::new(guarded, label)) as Boxed);
     stomp_core::progress::stage("Reading the pedal's name and firmware");
     let info = client.info().map_err(|e| {
         diag::log("conn", format!("reading device info failed: {e}"));
@@ -408,10 +519,7 @@ pub(crate) fn refresh_in(session: Option<&mut Session>) -> Result<Vec<ValueChang
     let s = session.ok_or("not connected")?;
     match s.client.refresh_changes(&mut s.tree, "root\\app") {
         Ok(c) => Ok(changes(c)),
-        Err(e) => {
-            s.broken = true;
-            Err(err(e))
-        }
+        Err(e) => Err(note_link(s, e)),
     }
 }
 
@@ -449,9 +557,9 @@ pub async fn refresh_paths<R: Runtime>(
     with_session(app, move |s| refresh_paths_in(s, &paths)).await
 }
 
-/// A timeout or I/O error means the link is probably dead: remember it so cleanup does not block on it.
+/// Link failures and uncertain replies retire the session; a refused command alone does not.
 pub(crate) fn note_link(s: &mut Session, e: stomp_core::Error) -> String {
-    if matches!(e, stomp_core::Error::Timeout | stomp_core::Error::Io(_)) {
+    if e.invalidates_session() {
         s.broken = true;
     }
     err(e)
@@ -495,15 +603,105 @@ pub async fn disconnect<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     blocking(move || disconnect_in(&app.state::<AppState>())).await
 }
 
-pub(crate) fn disconnect_in(state: &AppState) -> Result<(), String> {
-    let old = {
-        let mut lifecycle = state.1.lock().map_err(err)?;
-        let mut session = state.0.lock().map_err(err)?;
-        lifecycle.advance(Phase::Disconnected)?;
-        session.take()
-    };
-    close_session(old); // skips the tuner-off write when the link is known to be dead
+/// Releases the transition reservation only after local transport teardown returns.
+/// This does not guarantee that the pedal has resumed advertising.
+struct PhysicalTransition(Option<std::sync::Arc<Mutex<Lifecycle>>>);
+
+impl Drop for PhysicalTransition {
+    fn drop(&mut self) {
+        if let Some(source) = self.0.as_ref() {
+            if let Ok(mut lifecycle) = source.lock() {
+                lifecycle.physical_busy = false;
+                if matches!(lifecycle.phase, Phase::Connecting | Phase::Disconnecting) {
+                    lifecycle.phase = Phase::Disconnected;
+                }
+            }
+        }
+    }
+}
+
+fn reserve_connect(state: &AppState) -> Result<(u64, PhysicalTransition), String> {
+    let mut lifecycle = state.1.lock().map_err(err)?;
+    if lifecycle.shutting_down {
+        return Err("application is shutting down".into());
+    }
+    if lifecycle.physical_busy {
+        return Err("transport transition in progress".into());
+    }
+    let generation = lifecycle.advance(Phase::Connecting)?;
+    lifecycle.cancellation.store(true, Ordering::SeqCst);
+    lifecycle.cancellation = std::sync::Arc::new(AtomicBool::new(false));
+    lifecycle.physical_busy = true;
+    Ok((generation, PhysicalTransition(Some(state.1.clone()))))
+}
+
+fn reserve_disconnect(state: &AppState) -> Result<Option<PhysicalTransition>, String> {
+    reserve_disconnect_mode(state, false)
+}
+
+fn reserve_disconnect_mode(
+    state: &AppState,
+    shutdown: bool,
+) -> Result<Option<PhysicalTransition>, String> {
+    let mut lifecycle = state.1.lock().map_err(err)?;
+    if shutdown {
+        lifecycle.shutting_down = true;
+    }
+    if lifecycle.physical_busy {
+        // Invalidate an existing transition without waiting for its I/O or
+        // releasing its exclusive ownership.
+        if lifecycle.phase != Phase::Disconnecting {
+            lifecycle.advance(Phase::Disconnecting)?;
+        }
+        lifecycle.cancellation.store(true, Ordering::SeqCst);
+        return Ok(None);
+    }
+    lifecycle.advance(Phase::Disconnecting)?;
+    lifecycle.cancellation.store(true, Ordering::SeqCst);
+    lifecycle.physical_busy = true;
+    Ok(Some(PhysicalTransition(Some(state.1.clone()))))
+}
+
+fn finish_disconnect(
+    slot: &Mutex<Option<Session>>,
+    _transition: PhysicalTransition,
+) -> Result<(), String> {
+    let old = slot.lock().map_err(err)?.take();
+    close_session(old);
     Ok(())
+}
+
+pub(crate) fn disconnect_in(state: &AppState) -> Result<(), String> {
+    let Some(transition) = reserve_disconnect(state)? else {
+        return Ok(());
+    };
+    finish_disconnect(&state.0, transition)
+}
+
+/// Window callbacks must never wait for the device lock or transport Drop.
+pub(crate) fn shutdown_in(state: &AppState) -> Result<(), String> {
+    let Some(transition) = reserve_disconnect_mode(state, true)? else {
+        return Ok(());
+    };
+    let slot = state.0.clone();
+    std::thread::Builder::new()
+        .name("stomp-shutdown".into())
+        .spawn(move || {
+            if let Err(e) = finish_disconnect(&slot, transition) {
+                stomp_core::diag::log("conn", format!("shutdown failed: {e}"));
+            }
+        })
+        .map_err(err)?;
+    Ok(())
+}
+
+/// Observe the completion of the already-reserved teardown. No device lock is acquired.
+pub(crate) fn shutdown_complete(state: &AppState) -> bool {
+    state.1.lock().is_ok_and(|lifecycle| {
+        lifecycle.shutting_down
+            && !lifecycle.physical_busy
+            && lifecycle.phase == Phase::Disconnected
+    })
 }
 
 #[cfg(test)]
@@ -536,6 +734,9 @@ mod lifecycle_tests {
         let mut lifecycle = Lifecycle {
             generation: u64::MAX,
             phase: Phase::Connected,
+            physical_busy: false,
+            cancellation: std::sync::Arc::new(AtomicBool::new(false)),
+            shutting_down: false,
         };
         assert!(lifecycle.advance(Phase::Disconnected).is_err());
         assert_eq!(lifecycle.generation, u64::MAX);
@@ -549,7 +750,7 @@ mod lifecycle_tests {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            connect_with(&worker_state, &TunerPoll::default(), || {
+            connect_with(&worker_state, &TunerPoll::default(), |_| {
                 entered_tx.send(()).unwrap();
                 release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 if failure {
@@ -562,9 +763,14 @@ mod lifecycle_tests {
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let old_generation = state.1.lock().unwrap().generation;
         disconnect_in(&state).unwrap();
+        assert_eq!(state.1.lock().unwrap().phase, Phase::Disconnecting);
         if replacement {
-            connect_in(&state, &TunerPoll::default(), "sim", None).unwrap();
-            with_state(&state, |s| set_editing_in(s, false)).unwrap();
+            assert_eq!(
+                connect_in(&state, &TunerPoll::default(), "sim", None)
+                    .err()
+                    .unwrap(),
+                "transport transition in progress"
+            );
         }
         let current_generation = state.1.lock().unwrap().generation;
         assert!(current_generation > old_generation);
@@ -573,16 +779,16 @@ mod lifecycle_tests {
             worker.join().unwrap().err().unwrap(),
             "obsolete session result"
         );
-        let lifecycle = state.1.lock().unwrap();
-        assert_eq!(lifecycle.generation, current_generation);
-        assert_eq!(
-            lifecycle.phase,
-            if replacement {
-                Phase::Connected
-            } else {
-                Phase::Disconnected
-            }
-        );
+        {
+            let lifecycle = state.1.lock().unwrap();
+            assert_eq!(lifecycle.generation, current_generation);
+            assert_eq!(lifecycle.phase, Phase::Disconnected);
+            assert!(!lifecycle.physical_busy);
+        }
+        if replacement {
+            connect_in(&state, &TunerPoll::default(), "sim", None).unwrap();
+            with_state(&state, |s| set_editing_in(s, false)).unwrap();
+        }
         let slot = state.0.lock().unwrap();
         assert_eq!(slot.is_some(), replacement);
         if let Some(session) = slot.as_ref() {
@@ -616,5 +822,207 @@ mod lifecycle_tests {
         connect_in(&state, &TunerPoll::default(), "sim", None).unwrap();
         assert_eq!(state.1.lock().unwrap().generation, 4);
         assert_eq!(state.1.lock().unwrap().phase, Phase::Connected);
+    }
+
+    #[test]
+    fn closing_transport_blocks_new_open_until_drop_returns() {
+        struct GatedDrop {
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+
+        impl Transport for GatedDrop {
+            fn request(&mut self, _: &[String]) -> stomp_core::Result<String> {
+                panic!("broken session must not send cleanup writes");
+            }
+        }
+
+        impl Drop for GatedDrop {
+            fn drop(&mut self) {
+                self.entered.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let state = Arc::new(AppState::from_session(Some(Session {
+            client: Client::new(Box::new(GatedDrop {
+                entered: entered_tx,
+                release: release_rx,
+            }) as Boxed),
+            tree: Tree::from_browse(SIM_TREE).unwrap(),
+            source: "sim".into(),
+            editing: false,
+            broken: true,
+        })));
+        let closing = state.clone();
+        let worker = std::thread::spawn(move || disconnect_in(&closing));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(state.1.lock().unwrap().phase, Phase::Disconnecting);
+        assert_eq!(
+            connect_in(&state, &TunerPoll::default(), "sim", None)
+                .err()
+                .unwrap(),
+            "transport transition in progress"
+        );
+        disconnect_in(&state).unwrap();
+        assert!(state.1.lock().unwrap().physical_busy);
+        release_tx.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        assert_eq!(state.1.lock().unwrap().phase, Phase::Disconnected);
+        connect_in(&state, &TunerPoll::default(), "sim", None).unwrap();
+        assert_eq!(state.1.lock().unwrap().phase, Phase::Connected);
+    }
+
+    #[test]
+    fn lifecycle_reservation_does_not_wait_for_session_mutex() {
+        let state = AppState::default();
+        let slot = state.0.lock().unwrap();
+        let (generation, transition) = reserve_connect(&state).unwrap();
+        assert_eq!(state.1.lock().unwrap().phase, Phase::Connecting);
+        assert!(reserve_disconnect(&state).unwrap().is_none());
+        {
+            let lifecycle = state.1.lock().unwrap();
+            assert!(lifecycle.generation > generation);
+            assert_eq!(lifecycle.phase, Phase::Disconnecting);
+            assert!(lifecycle.physical_busy);
+        }
+        assert!(reserve_connect(&state).is_err());
+        drop(slot);
+        drop(transition);
+        assert_eq!(state.1.lock().unwrap().phase, Phase::Disconnected);
+    }
+
+    #[test]
+    fn command_admission_closes_during_reserved_disconnect() {
+        let (session, _) = open_session("sim", None).unwrap();
+        let state = AppState::from_session(Some(session));
+        let transition = reserve_disconnect(&state).unwrap().unwrap();
+        // The slot has not yet been detached, but a new command must not use it.
+        assert!(with_state(&state, |s| Ok(s.is_none())).unwrap());
+        let old = state.0.lock().unwrap().take();
+        close_session(old);
+        drop(transition);
+        assert!(with_state(&state, |s| Ok(s.is_none())).unwrap());
+        connect_in(&state, &TunerPoll::default(), "sim", None).unwrap();
+        assert!(with_state(&state, |s| Ok(s.is_some())).unwrap());
+    }
+
+    #[test]
+    fn background_access_respects_reserved_disconnect() {
+        let (session, _) = open_session("sim", None).unwrap();
+        let state = AppState::from_session(Some(session));
+        let transition = reserve_disconnect(&state).unwrap().unwrap();
+        let poll = TunerPoll::default();
+        let mut events = Vec::new();
+        tuner_poll_loop(&state, &poll, 0, |event| events.push(event));
+        assert!(matches!(
+            events.as_slice(),
+            [TunerEvent::Error(e)] if e == "not connected"
+        ));
+        let old = state.0.lock().unwrap().take();
+        close_session(old);
+        drop(transition);
+    }
+
+    #[test]
+    fn obsolete_ticket_cannot_execute_on_replacement() {
+        let state = AppState::default();
+        let poll = TunerPoll::default();
+        connect_in(&state, &poll, "sim", None).unwrap();
+        let ticket = session_generation(&state).unwrap();
+        disconnect_in(&state).unwrap();
+        connect_in(&state, &poll, "sim", None).unwrap();
+        let result: Result<(), String> = with_generation(&state, ticket, |_| {
+            panic!("obsolete command must not execute");
+        });
+        assert_eq!(result.unwrap_err(), "obsolete session command");
+        assert!(with_state(&state, |session| Ok(session.is_some())).unwrap());
+    }
+
+    #[test]
+    fn disconnected_ticket_never_acquires_future_session() {
+        let state = AppState::default();
+        let ticket = session_generation(&state).unwrap();
+        assert_eq!(ticket, None);
+        connect_in(&state, &TunerPoll::default(), "sim", None).unwrap();
+        assert!(with_generation(&state, ticket, |session| Ok(session.is_none())).unwrap());
+    }
+
+    #[test]
+    fn cancellation_signal_is_observed_without_device_lock() {
+        let state = AppState::default();
+        let (generation, transition) = reserve_connect(&state).unwrap();
+        let token = state.1.lock().unwrap().cancellation.clone();
+        let slot = state.0.lock().unwrap();
+        assert!(!token.load(Ordering::SeqCst));
+        assert!(reserve_disconnect(&state).unwrap().is_none());
+        assert!(token.load(Ordering::SeqCst));
+        assert!(state.1.lock().unwrap().generation > generation);
+        drop(slot);
+        drop(transition);
+        let (_, next) = reserve_connect(&state).unwrap();
+        assert!(!state.1.lock().unwrap().cancellation.load(Ordering::SeqCst));
+        drop(next);
+    }
+
+    #[test]
+    fn window_shutdown_admission_returns_while_io_slot_is_locked() {
+        let state = AppState::default();
+        let slot = state.0.lock().unwrap();
+        shutdown_in(&state).unwrap();
+        assert_eq!(state.1.lock().unwrap().phase, Phase::Disconnecting);
+        assert!(reserve_connect(&state).is_err());
+        drop(slot);
+        let until = Instant::now() + Duration::from_secs(5);
+        while state.1.lock().unwrap().physical_busy {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        assert_eq!(state.1.lock().unwrap().phase, Phase::Disconnected);
+    }
+
+    #[test]
+    fn cancelled_transport_rejects_normal_request_but_allows_tuner_cleanup() {
+        let flag = std::sync::Arc::new(AtomicBool::new(true));
+        let sim = SimDevice::from_browse(SIM_TREE).unwrap();
+        let mut transport = CancellableTransport {
+            inner: Box::new(sim),
+            cancel: flag.clone(),
+        };
+        assert!(transport.request(&["read root".into()]).is_err());
+        assert!(transport.cleanup_tuner_off().is_ok());
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(transport.request(&["read root".into()]).is_err());
+    }
+
+    #[test]
+    fn shutdown_permanently_closes_connection_admission() {
+        let state = AppState::default();
+        let transition = reserve_disconnect_mode(&state, true).unwrap().unwrap();
+        assert!(!shutdown_complete(&state));
+        assert_eq!(
+            reserve_connect(&state).err().unwrap(),
+            "application is shutting down"
+        );
+        drop(transition);
+        assert!(shutdown_complete(&state));
+        assert!(reserve_connect(&state).is_err());
+    }
+
+    #[test]
+    fn shutdown_invalidates_an_existing_connect_and_waits_for_owner() {
+        let state = AppState::default();
+        let (generation, transition) = reserve_connect(&state).unwrap();
+        assert!(reserve_disconnect_mode(&state, true).unwrap().is_none());
+        assert!(!shutdown_complete(&state));
+        {
+            let lifecycle = state.1.lock().unwrap();
+            assert!(lifecycle.generation > generation);
+            assert!(lifecycle.cancellation.load(Ordering::SeqCst));
+        }
+        drop(transition);
+        assert!(shutdown_complete(&state));
     }
 }

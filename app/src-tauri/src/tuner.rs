@@ -21,8 +21,7 @@ pub(crate) fn tuner_sample_in(session: Option<&mut Session>) -> Result<TunerSamp
         .client
         .refresh_changes(&mut s.tree, "root\\settings\\tuner")
     {
-        s.broken = true;
-        return Err(err(e));
+        return Err(note_link(s, e));
     }
     let num = |p: &str| s.tree.get(p).and_then(|n| n.value.as_f64()).unwrap_or(0.0);
     let freq = num("root\\settings\\tuner\\tuner\\_freq");
@@ -92,23 +91,36 @@ pub(crate) fn tuner_poll_loop(
     gen: u64,
     mut emit: impl FnMut(TunerEvent),
 ) {
+    let generation = match session_generation(state) {
+        Ok(generation) => generation,
+        Err(e) => {
+            emit(TunerEvent::Error(e));
+            return;
+        }
+    };
     let mut next = Instant::now();
     let mut last: Option<TunerSample> = None;
     loop {
         if poll.0.load(Ordering::SeqCst) != gen {
             return;
         }
-        let sample = {
-            let mut guard = match state.0.lock() {
-                Ok(g) => g,
-                Err(_) => {
-                    emit(TunerEvent::Error(
-                        "the device session is unavailable".to_string(),
-                    ));
-                    return;
-                }
-            };
-            tuner_sample_in(guard.as_mut())
+        let sample = with_generation(state, generation, |session| {
+            // A poll stopped while waiting for device I/O must not read a new session.
+            if poll.0.load(Ordering::SeqCst) != gen {
+                return Ok(None);
+            }
+            tuner_sample_in(session).map(Some)
+        });
+        if poll.0.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        if session_generation(state).ok() != Some(generation) {
+            return;
+        }
+        let sample = match sample {
+            Ok(Some(sample)) => Ok(sample),
+            Ok(None) => return,
+            Err(e) => Err(e),
         };
         match sample {
             Ok(s) => {
@@ -141,6 +153,7 @@ pub async fn stop_tuner(poll: State<'_, TunerPoll>) -> Result<(), String> {
 
 /// Never leave the pedal in tuner mode: write OFF if the tree says it is on. Best effort (the
 /// connection may already be gone), and the only write this does is the tuner power.
+#[cfg(test)]
 pub(crate) fn tuner_off_in(session: Option<&mut Session>) {
     if let Some(s) = session.filter(|s| !s.broken) {
         let on = s

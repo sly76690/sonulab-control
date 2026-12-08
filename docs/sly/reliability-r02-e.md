@@ -1,0 +1,5 @@
+# R02-E — Resource management (BLE transport)
+
+Base: ed7c9e94d60ed10fed5cc32d59784c1169f90209. Bound asynchronous Bluetooth manager/adapter, scan, connection, discovery, notification subscription and disconnect calls; stop scanning after scan completion/error; clean up partial opens before returning failure. Wrap full GATT exchange including writes in 90-second deadline. Retire the worker after a failed exchange to avoid same-link stale reply reuse; never replay writes. Join failed startup worker and retain join-on-drop ownership. Two helper tests for completed and pending asynchronous operations. No firmware or dependency changes.
+
+Limits: deadlines are cooperative Tokio deadlines, not a guarantee against native driver blocking. Local worker completion or disconnect timeout does not prove radio release. Startup receive and worker join remain synchronous; UI window close, independent discovery scan, cancellation of active requests and recovery remain outstanding. No automatic reconnect or transport quarantine introduced. Compilation, fmt, Clippy, CI and hardware validation deferred. Do not merge until validated.
