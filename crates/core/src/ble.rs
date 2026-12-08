@@ -345,4 +345,47 @@ mod tests {
         assert_eq!(chunks(&[], 20).count(), 0);
         assert_eq!(chunks(&[1, 2, 3], 0).count(), 3); // size 0 is treated as 1
     }
+
+    #[test]
+    fn sly_r01_drop_closes_job_channel_and_joins_fake_worker() {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            assert!(rx.recv_timeout(Duration::from_secs(5)).is_err());
+            done_tx.send(()).unwrap();
+        });
+        let transport = BleTransport {
+            jobs: Some(tx),
+            worker: Some(worker),
+        };
+        drop(transport);
+        done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn sly_r01_drop_waits_for_worker_teardown() {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            assert!(rx.recv_timeout(Duration::from_secs(5)).is_err());
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let transport = BleTransport {
+            jobs: Some(tx),
+            worker: Some(worker),
+        };
+        let (done_tx, done_rx) = mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            drop(transport);
+            done_tx.send(()).unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = done_rx.recv_timeout(Duration::from_millis(50));
+        release_tx.send(()).unwrap();
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        closer.join().unwrap();
+    }
 }

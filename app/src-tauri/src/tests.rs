@@ -738,3 +738,90 @@ fn scanning_without_bluetooth_lists_usb_and_wifi_only() {
     // the default follows the build type and platform (an unset override)
     let _ = bluetooth_default();
 }
+
+// SLY-R01 phase 2: characterize actual session locking using a gated transport.
+#[test]
+fn sly_r01_disconnect_waits_for_inflight_session_request() {
+    use std::sync::mpsc;
+    struct GatedTransport {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+    impl Transport for GatedTransport {
+        fn request(&mut self, _: &[String]) -> stomp_core::Result<String> {
+            self.entered.send(()).unwrap();
+            let _ = self.release.recv_timeout(Duration::from_secs(5));
+            Err(stomp_core::Error::Timeout)
+        }
+    }
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let state = Arc::new(AppState::default());
+    *state.0.lock().unwrap() = Some(Session {
+        client: Client::new(Box::new(GatedTransport {
+            entered: entered_tx,
+            release: release_rx,
+        }) as Boxed),
+        tree: Tree::from_browse(SIM_TREE).unwrap(),
+        source: "sim".into(),
+        editing: false,
+        broken: false,
+    });
+    let reader_state = state.clone();
+    let reader = std::thread::spawn(move || with_state(&reader_state, refresh_in));
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Deterministic proof of the lock being held during I/O.
+    assert!(matches!(
+        state.0.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    ));
+    let (done_tx, done_rx) = mpsc::channel();
+    let closer_state = state.clone();
+    let closer = std::thread::spawn(move || {
+        done_tx.send(disconnect_in(&closer_state)).unwrap();
+    });
+    let early = done_rx.recv_timeout(Duration::from_millis(50));
+    release_tx.send(()).unwrap();
+    assert!(reader.join().unwrap().is_err());
+    assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    closer.join().unwrap();
+    assert!(state.0.lock().unwrap().is_none());
+    connect_in(&state, &TunerPoll::default(), "sim", None).unwrap();
+    assert!(state.0.lock().unwrap().is_some());
+}
+
+#[test]
+fn sly_r01_connect_guard_does_not_cancel_in_progress_connection() {
+    use std::sync::mpsc;
+    let state = Arc::new(AppState::default());
+    let poll = Arc::new(TunerPoll::default());
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let worker_state = state.clone();
+    let worker_poll = poll.clone();
+    let worker = std::thread::spawn(move || {
+        connect_guarded(&worker_poll.1, || {
+            // Gate the connection before installation. This models the vulnerable
+            // interval; it does not instrument the real hardware open call.
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            connect_in(&worker_state, &worker_poll, "sim", None)
+        })
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        connect_guarded(&poll.1, || Ok(())).unwrap_err(),
+        "already connecting"
+    );
+    disconnect_in(&state).unwrap();
+    assert!(state.0.lock().unwrap().is_none());
+    release_tx.send(()).unwrap();
+    assert!(worker.join().unwrap().is_ok());
+    // Characterization: disconnect did not invalidate the outstanding connect.
+    assert!(state.0.lock().unwrap().is_some());
+    disconnect_in(&state).unwrap();
+}
