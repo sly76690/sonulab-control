@@ -1,0 +1,72 @@
+name: SLY macOS preview
+on:
+  push:
+    branches: [feature/sly-r03-recovery]
+    paths: [.github/workflows/sly-preview-macos.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: app/package.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: app/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sly-preview-arm64
+      - name: Configure isolated simulation preview
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          p = pathlib.Path("app/src-tauri/tauri.conf.json")
+          c = json.loads(p.read_text())
+          c["productName"] = "SonuLab Control SLY Preview"
+          c["identifier"] = "fr.slyengineering.sonulabcontrol.preview"
+          c["app"]["windows"][0]["title"] = c["productName"]
+          c["bundle"]["createUpdaterArtifacts"] = False
+          c["plugins"]["updater"]["endpoints"] = []
+          p.write_text(json.dumps(c, indent=2))
+          p = pathlib.Path("app/src/App.svelte")
+          s = p.read_text()
+          old = 'if (inTauri()) void store.connect("usb");'
+          assert old in s
+          p.write_text(s.replace(old, 'if (inTauri()) void store.connect("sim");'))
+          p = pathlib.Path("app/src-tauri/src/session.rs")
+          s = p.read_text()
+          old = '    use stomp_core::diag;\n    if cancel.load(Ordering::SeqCst) {'
+          assert old in s
+          p.write_text(s.replace(old, '    use stomp_core::diag;\n    if source != "sim" { return Err("Simulation-only preview".into()); }\n    if cancel.load(Ordering::SeqCst) {', 1))
+          PY
+      - name: Install dependencies
+        working-directory: app
+        run: pnpm install --frozen-lockfile
+      - name: Build ARM64 DMG
+        working-directory: app
+        env:
+          APPLE_SIGNING_IDENTITY: "-"
+        run: pnpm tauri build --target aarch64-apple-darwin --bundles dmg
+      - name: Verify and stage installer
+        run: |
+          dmg=$(find target/aarch64-apple-darwin/release/bundle/dmg -name '*.dmg' -print -quit)
+          test -n "$dmg"
+          mkdir -p preview
+          cp "$dmg" preview/SonuLab-Control-SLY-Preview-01-arm64.dmg
+          hdiutil verify preview/SonuLab-Control-SLY-Preview-01-arm64.dmg
+          cd preview
+          shasum -a 256 *.dmg > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SonuLab-Control-SLY-Preview-01-arm64
+          path: preview/
+          if-no-files-found: error
