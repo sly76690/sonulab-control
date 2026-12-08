@@ -43,13 +43,24 @@ struct Admission {
 
 impl Admission {
     fn acquire(&self) -> Result<Permit<'_>> {
-        if self.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            return Err(Error::disconnected("bluetooth transport transition in progress"));
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(Error::disconnected(
+                "bluetooth transport transition in progress",
+            ));
         }
-        let permit = Permit { admission: self, clean: false };
+        let permit = Permit {
+            admission: self,
+            clean: false,
+        };
         if self.quarantined.load(Ordering::SeqCst) {
             // Do not clear quarantine while rejecting a new connection.
-            return Err(Error::disconnected("bluetooth release unconfirmed; reset Bluetooth or restart the app"));
+            return Err(Error::disconnected(
+                "bluetooth release unconfirmed; reset Bluetooth or restart the app",
+            ));
         }
         Ok(permit)
     }
@@ -213,7 +224,11 @@ impl Transport for BleTransport {
     }
 
     fn cleanup_tuner_off(&mut self) -> Result<String> {
-        let line = format!("write {}:{}", crate::policy::TUNER_ON, serde_json::json!({"value": "OFF"}));
+        let line = format!(
+            "write {}:{}",
+            crate::policy::TUNER_ON,
+            serde_json::json!({"value": "OFF"})
+        );
         self.submit(encode(&[line]), true)
     }
 }
@@ -230,12 +245,15 @@ impl BleTransport {
                 reply: tx,
             })
             .map_err(|_| Error::disconnected("bluetooth connection lost"))?;
-        let timeout = if cleanup { Duration::from_secs(3) } else { TOTAL_TIMEOUT + Duration::from_secs(5) };
-        rx.recv_timeout(timeout)
-            .map_err(|e| match e {
-                mpsc::RecvTimeoutError::Timeout => Error::Timeout,
-                mpsc::RecvTimeoutError::Disconnected => Error::disconnected("bluetooth worker stopped"),
-            })?
+        let timeout = if cleanup {
+            Duration::from_secs(3)
+        } else {
+            TOTAL_TIMEOUT + Duration::from_secs(5)
+        };
+        rx.recv_timeout(timeout).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => Error::Timeout,
+            mpsc::RecvTimeoutError::Disconnected => Error::disconnected("bluetooth worker stopped"),
+        })?
     }
 }
 
@@ -322,8 +340,16 @@ async fn worker(
         let result = if job.cleanup {
             tokio::time::timeout(
                 Duration::from_secs(2),
-                exchange(&peripheral, &rx_char, &mut notifications, &mut reader, &job.frame),
-            ).await.unwrap_or(Err(Error::Timeout))
+                exchange(
+                    &peripheral,
+                    &rx_char,
+                    &mut notifications,
+                    &mut reader,
+                    &job.frame,
+                ),
+            )
+            .await
+            .unwrap_or(Err(Error::Timeout))
         } else {
             let request = tokio::time::timeout(
                 TOTAL_TIMEOUT,
@@ -338,12 +364,8 @@ async fn worker(
             let stop = cancelled(&cancel);
             futures::pin_mut!(request, stop);
             match futures::future::select(stop, request).await {
-                futures::future::Either::Left(_) => {
-                    Err(Error::cancelled())
-                }
-                futures::future::Either::Right((reply, _)) => {
-                    reply.unwrap_or(Err(Error::Timeout))
-                }
+                futures::future::Either::Left(_) => Err(Error::cancelled()),
+                futures::future::Either::Right((reply, _)) => reply.unwrap_or(Err(Error::Timeout)),
             }
         };
         let failed = result.is_err();

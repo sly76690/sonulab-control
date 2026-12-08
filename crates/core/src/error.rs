@@ -41,16 +41,24 @@ impl Error {
     pub fn invalidates_session(&self) -> bool {
         matches!(
             self.failure_class(),
-            FailureClass::LinkUnusable | FailureClass::ProtocolUncertain | FailureClass::DeviceUnavailable
+            FailureClass::LinkUnusable
+                | FailureClass::ProtocolUncertain
+                | FailureClass::DeviceUnavailable
         )
     }
 
     pub fn disconnected(message: impl Into<String>) -> Self {
-        Self::Io(std::io::Error::new(std::io::ErrorKind::NotConnected, message.into()))
+        Self::Io(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            message.into(),
+        ))
     }
 
     pub fn cancelled() -> Self {
-        Self::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, "session cancelled"))
+        Self::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "session cancelled",
+        ))
     }
 }
 
@@ -77,7 +85,10 @@ mod tests {
 
     #[test]
     fn refused_commands_do_not_invalidate_session() {
-        for error in [Error::Rejected("locked".into()), Error::NotFound("path".into())] {
+        for error in [
+            Error::Rejected("locked".into()),
+            Error::NotFound("path".into()),
+        ] {
             assert_eq!(error.failure_class(), FailureClass::CommandRefused);
             assert!(!error.invalidates_session());
         }

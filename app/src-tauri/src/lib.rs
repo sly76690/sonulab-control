@@ -71,12 +71,18 @@ fn begin_exit<R: Runtime>(app: &AppHandle<R>) {
             let deadline = Instant::now() + EXIT_GRACE;
             while !shutdown_complete(&handle.state::<AppState>()) {
                 if Instant::now() >= deadline {
-                    stomp_core::diag::log("conn", "exit deadline reached; transport release unconfirmed");
+                    stomp_core::diag::log(
+                        "conn",
+                        "exit deadline reached; transport release unconfirmed",
+                    );
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            handle.state::<ExitGate>().released.store(true, Ordering::SeqCst);
+            handle
+                .state::<ExitGate>()
+                .released
+                .store(true, Ordering::SeqCst);
             handle.exit(0);
         })
     {
@@ -131,7 +137,10 @@ pub fn run() {
             }
             // Mobile teardown is best effort; the OS controls process lifetime.
             #[cfg(not(desktop))]
-            if matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) {
+            if matches!(
+                event,
+                WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+            ) {
                 let app = window.app_handle();
                 app.state::<TunerPoll>().0.fetch_add(1, Ordering::SeqCst);
                 if let Err(e) = shutdown_in(&app.state::<AppState>()) {

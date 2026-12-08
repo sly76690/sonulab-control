@@ -29,7 +29,10 @@ pub trait Transport {
 
     /// Reserved cleanup operation, invoked only on a detached, healthy session.
     fn cleanup_tuner_off(&mut self) -> Result<String> {
-        self.request(&[write_line(crate::policy::TUNER_ON, &Value::String("OFF".into()))])
+        self.request(&[write_line(
+            crate::policy::TUNER_ON,
+            &Value::String("OFF".into()),
+        )])
     }
 }
 

@@ -92,8 +92,7 @@ pub struct Shared {
 
 impl Shared {
     fn bind_session(&self, state: &AppState) -> Result<(), String> {
-        *self.session_source.lock().map_err(|e| e.to_string())? =
-            Some(generation_source(state));
+        *self.session_source.lock().map_err(|e| e.to_string())? = Some(generation_source(state));
         self.clear();
         Ok(())
     }
@@ -141,11 +140,11 @@ impl Shared {
         if let Ok(mut s) = self.seen.lock() {
             *s = Some(MidiSeen { channel, cc, value });
         }
-        let generation = self
-            .session_source
-            .lock()
-            .ok()
-            .and_then(|source| source.as_ref().and_then(|s| generation_from(s).ok().flatten()));
+        let generation = self.session_source.lock().ok().and_then(|source| {
+            source
+                .as_ref()
+                .and_then(|s| generation_from(s).ok().flatten())
+        });
         let (Ok(rules), Ok(mut pending)) = (self.rules.lock(), self.pending.lock()) else {
             return;
         };
@@ -1176,11 +1175,15 @@ mod tests {
         crate::connect_in(&st, &crate::TunerPoll::default(), "sim", None).unwrap();
         let before = value(&st, path);
         let out = run(&shared, &st);
-        assert!(out.iter().any(|o| matches!(o, Out::Error(e) if e == "obsolete session command")));
+        assert!(out
+            .iter()
+            .any(|o| matches!(o, Out::Error(e) if e == "obsolete session command")));
         assert!(!out.iter().any(|o| matches!(o, Out::Changes(_))));
         assert_eq!(value(&st, path), before);
         shared.on_message(&[0xB0, 40, 127]);
-        assert!(run(&shared, &st).iter().any(|o| matches!(o, Out::Changes(_))));
+        assert!(run(&shared, &st)
+            .iter()
+            .any(|o| matches!(o, Out::Changes(_))));
     }
 
     #[test]
@@ -1193,7 +1196,9 @@ mod tests {
         shared.on_message(&[0xB0, 40, 127]);
         crate::connect_in(&st, &crate::TunerPoll::default(), "sim", None).unwrap();
         let before = value(&st, path);
-        assert!(!run(&shared, &st).iter().any(|o| matches!(o, Out::Changes(_))));
+        assert!(!run(&shared, &st)
+            .iter()
+            .any(|o| matches!(o, Out::Changes(_))));
         assert_eq!(value(&st, path), before);
     }
 }

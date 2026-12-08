@@ -20,7 +20,10 @@ pub(crate) struct Session {
 }
 
 #[derive(Default)]
-pub(crate) struct AppState(pub(crate) std::sync::Arc<Mutex<Option<Session>>>, std::sync::Arc<Mutex<Lifecycle>>);
+pub(crate) struct AppState(
+    pub(crate) std::sync::Arc<Mutex<Option<Session>>>,
+    std::sync::Arc<Mutex<Lifecycle>>,
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Phase {
@@ -83,7 +86,7 @@ impl AppState {
                 generation: 0,
                 phase,
                 physical_busy: false,
-            cancellation: std::sync::Arc::new(AtomicBool::new(false)),
+                cancellation: std::sync::Arc::new(AtomicBool::new(false)),
                 shutting_down: false,
             })),
         )
@@ -136,8 +139,10 @@ pub(crate) type SessionGeneration = Option<u64>;
 
 pub(crate) fn generation_from(lifecycle: &Mutex<Lifecycle>) -> Result<SessionGeneration, String> {
     let lifecycle = lifecycle.lock().map_err(err)?;
-    Ok((lifecycle.phase == Phase::Connected && !lifecycle.physical_busy)
-        .then_some(lifecycle.generation))
+    Ok(
+        (lifecycle.phase == Phase::Connected && !lifecycle.physical_busy)
+            .then_some(lifecycle.generation),
+    )
 }
 
 pub(crate) fn session_generation(state: &AppState) -> Result<SessionGeneration, String> {
@@ -266,7 +271,9 @@ pub(crate) fn connect_in(
     source: &str,
     address: Option<&str>,
 ) -> Result<Snapshot, String> {
-    connect_with(state, poll, |cancel| open_session_with_cancel(source, address, cancel))
+    connect_with(state, poll, |cancel| {
+        open_session_with_cancel(source, address, cancel)
+    })
 }
 
 /// Injection seam for deterministic lifecycle tests; production uses the real opener.
@@ -372,7 +379,10 @@ fn open_session_with_cancel(
         "wifi" => "wifi",
         _ => "sim",
     };
-    let guarded = CancellableTransport { inner: transport, cancel };
+    let guarded = CancellableTransport {
+        inner: transport,
+        cancel,
+    };
     let mut client = Client::new(Box::new(diag::Logged::new(guarded, label)) as Boxed);
     stomp_core::progress::stage("Reading the pedal's name and firmware");
     let info = client.info().map_err(|e| {
@@ -688,7 +698,8 @@ pub(crate) fn shutdown_in(state: &AppState) -> Result<(), String> {
 /// Observe the completion of the already-reserved teardown. No device lock is acquired.
 pub(crate) fn shutdown_complete(state: &AppState) -> bool {
     state.1.lock().is_ok_and(|lifecycle| {
-        lifecycle.shutting_down && !lifecycle.physical_busy
+        lifecycle.shutting_down
+            && !lifecycle.physical_busy
             && lifecycle.phase == Phase::Disconnected
     })
 }
@@ -724,7 +735,7 @@ mod lifecycle_tests {
             generation: u64::MAX,
             phase: Phase::Connected,
             physical_busy: false,
-                cancellation: std::sync::Arc::new(AtomicBool::new(false)),
+            cancellation: std::sync::Arc::new(AtomicBool::new(false)),
             shutting_down: false,
         };
         assert!(lifecycle.advance(Phase::Disconnected).is_err());
@@ -939,7 +950,6 @@ mod lifecycle_tests {
         assert!(with_generation(&state, ticket, |session| Ok(session.is_none())).unwrap());
     }
 
-
     #[test]
     fn cancellation_signal_is_observed_without_device_lock() {
         let state = AppState::default();
@@ -977,7 +987,10 @@ mod lifecycle_tests {
     fn cancelled_transport_rejects_normal_request_but_allows_tuner_cleanup() {
         let flag = std::sync::Arc::new(AtomicBool::new(true));
         let sim = SimDevice::from_browse(SIM_TREE).unwrap();
-        let mut transport = CancellableTransport { inner: Box::new(sim), cancel: flag.clone() };
+        let mut transport = CancellableTransport {
+            inner: Box::new(sim),
+            cancel: flag.clone(),
+        };
         assert!(transport.request(&["read root".into()]).is_err());
         assert!(transport.cleanup_tuner_off().is_ok());
         assert!(flag.load(Ordering::SeqCst));
