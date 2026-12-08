@@ -66,9 +66,10 @@ pub fn run() {
             ) {
                 let app = window.app_handle();
                 app.state::<TunerPoll>().0.fetch_add(1, Ordering::SeqCst);
-                if let Ok(mut g) = app.state::<AppState>().0.lock() {
-                    tuner_off_in(g.as_mut());
-                };
+                let _ = with_state(&app.state::<AppState>(), |session| {
+                    tuner_off_in(session);
+                    Ok(())
+                });
             }
         })
         .invoke_handler(tauri::generate_handler![

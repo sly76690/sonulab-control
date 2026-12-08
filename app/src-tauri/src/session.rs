@@ -129,7 +129,7 @@ pub(crate) fn with_state<T>(
     state: &AppState,
     f: impl FnOnce(Option<&mut Session>) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut guard = state.0.lock().map_err(err)?;
+    let mut guard = state.0.lock().map_err(|_| "the device session is unavailable".to_string())?;
     let admitted = {
         let lifecycle = state.1.lock().map_err(err)?;
         lifecycle.phase == Phase::Connected && !lifecycle.physical_busy
@@ -774,5 +774,22 @@ mod lifecycle_tests {
         assert!(with_state(&state, |s| Ok(s.is_none())).unwrap());
         connect_in(&state, &TunerPoll::default(), "sim", None).unwrap();
         assert!(with_state(&state, |s| Ok(s.is_some())).unwrap());
+    }
+
+    #[test]
+    fn background_access_respects_reserved_disconnect() {
+        let (session, _) = open_session("sim", None).unwrap();
+        let state = AppState::from_session(Some(session));
+        let transition = reserve_disconnect(&state).unwrap().unwrap();
+        let poll = TunerPoll::default();
+        let mut events = Vec::new();
+        tuner_poll_loop(&state, &poll, 0, |event| events.push(event));
+        assert!(matches!(
+            events.as_slice(),
+            [TunerEvent::Error(e)] if e == "not connected"
+        ));
+        let old = state.0.lock().unwrap().take();
+        close_session(old);
+        drop(transition);
     }
 }

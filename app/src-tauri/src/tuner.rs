@@ -98,17 +98,20 @@ pub(crate) fn tuner_poll_loop(
         if poll.0.load(Ordering::SeqCst) != gen {
             return;
         }
-        let sample = {
-            let mut guard = match state.0.lock() {
-                Ok(g) => g,
-                Err(_) => {
-                    emit(TunerEvent::Error(
-                        "the device session is unavailable".to_string(),
-                    ));
-                    return;
-                }
-            };
-            tuner_sample_in(guard.as_mut())
+        let sample = with_state(state, |session| {
+            // A poll stopped while waiting for device I/O must not read a new session.
+            if poll.0.load(Ordering::SeqCst) != gen {
+                return Ok(None);
+            }
+            tuner_sample_in(session).map(Some)
+        });
+        if poll.0.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        let sample = match sample {
+            Ok(Some(sample)) => Ok(sample),
+            Ok(None) => return,
+            Err(e) => Err(e),
         };
         match sample {
             Ok(s) => {

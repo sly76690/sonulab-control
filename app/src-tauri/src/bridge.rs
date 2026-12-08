@@ -13,7 +13,7 @@
 //! are told apart by their MIDI channel (a merged or chained port works the same way). Two controllers on the same
 //! channel and CC cannot be separated, and a message does not say which port it came from.
 
-use crate::{write_many_in, AppState, ValueChange};
+use crate::{with_state, write_many_in, AppState, ValueChange};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -156,45 +156,51 @@ impl Shared {
             Ok(mut p) if !p.is_empty() => p.drain().collect(),
             _ => return,
         };
-        let Ok(mut guard) = state.0.lock() else {
-            return;
-        };
-        let mut problem = None;
-        // Work out every value first, then send them all together: one message (and one wait for the pedal's
-        // answer) for a whole sweep instead of one per parameter.
-        let mut batch: Vec<(String, Value)> = Vec::new();
-        for (target, (rule, v)) in pending {
-            let value = match guard.as_ref() {
-                None => Err("not connected".to_string()),
-                // A link that already failed is not tried again: every attempt would block until the
-                // transport times out, with the session locked for everything else.
-                Some(s) if s.broken => Err("the pedal is not responding".to_string()),
-                Some(s) => rule_value(&s.tree, &rule, v).map_err(|e| e.to_string()),
-            };
-            match value {
-                // The pedal already has this value: nothing to send.
-                Ok(value)
-                    if guard
-                        .as_ref()
-                        .is_some_and(|s| same_value(&s.tree, &target, &value)) => {}
-                Ok(value) => batch.push((target.to_string(), value)),
-                Err(e) => problem = Some(e),
-            }
-        }
-        let mut done = Vec::new();
-        if !batch.is_empty() {
-            for r in write_many_in(guard.as_mut(), &batch) {
-                match r {
-                    Ok(c) => done.push(c),
+        let result = with_state(state, |session| {
+            let mut problem = None;
+            // Work out every value first, then send them all together: one message (and one wait for the pedal's
+            // answer) for a whole sweep instead of one per parameter.
+            let mut batch: Vec<(String, Value)> = Vec::new();
+            for (target, (rule, v)) in pending {
+                let value = match session.as_ref() {
+                    None => Err("not connected".to_string()),
+                    // A link that already failed is not tried again: every attempt would block until the
+                    // transport times out, with the session locked for everything else.
+                    Some(s) if s.broken => Err("the pedal is not responding".to_string()),
+                    Some(s) => rule_value(&s.tree, &rule, v).map_err(|e| e.to_string()),
+                };
+                match value {
+                    // The pedal already has this value: nothing to send.
+                    Ok(value)
+                        if session
+                            .as_ref()
+                            .is_some_and(|s| same_value(&s.tree, &target, &value)) => {}
+                    Ok(value) => batch.push((target.to_string(), value)),
                     Err(e) => problem = Some(e),
                 }
             }
-        }
-        if !done.is_empty() {
-            emit(Out::Changes(done));
-        }
-        if let Some(e) = problem {
-            emit(Out::Error(e));
+            let mut done = Vec::new();
+            if !batch.is_empty() {
+                for r in write_many_in(session, &batch) {
+                    match r {
+                        Ok(c) => done.push(c),
+                        Err(e) => problem = Some(e),
+                    }
+                }
+            }
+            Ok((done, problem))
+        });
+        // Do not invoke application callbacks while holding the device I/O lock.
+        match result {
+            Ok((done, problem)) => {
+                if !done.is_empty() {
+                    emit(Out::Changes(done));
+                }
+                if let Some(e) = problem {
+                    emit(Out::Error(e));
+                }
+            }
+            Err(e) => emit(Out::Error(e)),
         }
     }
 }
@@ -210,13 +216,14 @@ fn same_value(tree: &stomp_core::Tree, path: &str, value: &Value) -> bool {
 
 /// Check each rule against the connected pedal's tree (when there is one) so the screen can say what is wrong.
 pub fn check_rules(state: &AppState, rules: &[BridgeRule]) -> Result<(), String> {
-    let guard = state.0.lock().map_err(|e| e.to_string())?;
-    let Some(s) = guard.as_ref() else {
-        return Ok(());
-    };
-    rules
-        .iter()
-        .try_for_each(|r| validate_rule(&s.tree, r).map_err(|e| e.to_string()))
+    with_state(state, |session| {
+        let Some(s) = session else {
+            return Ok(());
+        };
+        rules
+            .iter()
+            .try_for_each(|r| validate_rule(&s.tree, r).map_err(|e| e.to_string()))
+    })
 }
 
 pub struct BridgeState {
@@ -1101,4 +1108,19 @@ mod tests {
     }
 
     include!("bridge_hw_tests.rs");
+
+    #[test]
+    fn flush_callbacks_run_without_holding_session_lock() {
+        let (shared, st) = (Shared::default(), state(true));
+        shared.set_rules(vec![rule(40, "root\\app\\delay\\fdbk", 0.0, 100.0)]);
+        shared.on_message(&[0xB0, 40, 127]);
+        let mut changed = false;
+        shared.flush(&st, &mut |out| {
+            if matches!(out, Out::Changes(_)) {
+                assert!(st.0.try_lock().is_ok());
+                changed = true;
+            }
+        });
+        assert!(changed);
+    }
 }
